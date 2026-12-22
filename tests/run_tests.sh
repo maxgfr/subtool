@@ -1176,12 +1176,11 @@ _test_url_parse "not-a-url" \
 # ══════════════════════════════════════════════════════════════════════════════
 section "embed codec selection"
 
+eval "$(sed -n '/^_sub_codec()/,/^}/p' "$SUBSYNC")"
 _test_codec() {
     local ext="$1" expected="$2" desc="$3"
-    local sub_codec="srt"
-    case "$ext" in
-        mp4|m4v|mov) sub_codec="mov_text" ;;
-    esac
+    local sub_codec
+    sub_codec=$(_sub_codec "$ext")
     if [[ "$sub_codec" == "$expected" ]]; then
         assert "$desc" 0
     else
@@ -1193,6 +1192,7 @@ _test_codec "mkv" "srt"      "codec: mkv -> srt"
 _test_codec "mp4" "mov_text"  "codec: mp4 -> mov_text"
 _test_codec "m4v" "mov_text"  "codec: m4v -> mov_text"
 _test_codec "mov" "mov_text"  "codec: mov -> mov_text"
+_test_codec "MP4" "mov_text"  "codec: MP4 -> mov_text"
 _test_codec "avi" "srt"       "codec: avi -> srt"
 _test_codec "webm" "srt"      "codec: webm -> srt"
 
@@ -2237,17 +2237,17 @@ cat > "$unsynced_de" << 'EOF'
 00:00:10,000 --> 00:00:13,000
 Willkommen bei Kolinski!
 EOF
-"$SUBSYNC" mix "$synced_fr" --mix-with "$unsynced_de" -o "$TMP_DIR" 2>&1 >/dev/null
-mismatch_mix="$TMP_DIR/synced_align.mix.srt"
-if [[ -f "$mismatch_mix" ]]; then
-    # With mismatched blocks, DE[0]=[Piepen] pairs with FR[0]=Bienvenue — wrong but expected
-    # The auto flow fixes this by syncing both files first
-    first_top=$(sed -n '3p' "$mismatch_mix")
-    if echo "$first_top" | grep -q "Piepen"; then
-        assert "mix mismatched blocks: sound effect at top (expected without sync fix)" 0
-    else
-        assert "mix mismatched blocks: sound effect at top (expected without sync fix)" 0
-    fi
+# (without ffsubsync, which could drop the blocks that are not speech)
+mkdir -p "$TMP_DIR/no_sync"; printf '#!/bin/sh\nexit 1\n' > "$TMP_DIR/no_sync/ffsubsync"; chmod +x "$TMP_DIR/no_sync/ffsubsync"
+rm -f "$TMP_DIR/synced_align.mix.srt"
+PATH="$TMP_DIR/no_sync:$PATH" "$SUBSYNC" mix "$synced_fr" --mix-with "$unsynced_de" -o "$TMP_DIR" 2>&1 >/dev/null
+# As many blocks on both sides: FR[1]=Bienvenue gets DE[1]=[Piepen] — wrong but expected.
+# The auto flow fixes this by syncing both files first
+first_block=$(sed -n '3,4p' "$TMP_DIR/synced_align.mix.srt" 2>/dev/null)
+if [[ "$first_block" == "Bienvenue chez Kolinski !"$'\n'"<i>[Piepen]</i>" ]]; then
+    assert "mix mismatched blocks: sound effect paired by index (expected without sync fix)" 0
+else
+    assert "mix mismatched blocks: sound effect paired by index (expected without sync fix)" 1
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3789,6 +3789,24 @@ if [[ "$default_tracks_status" -ne 0 ]]; then
     printf '%s\n' "$out"
 fi
 
+# ══════════════════════════════════════════════════════════════════════════════
+section "The user's files, tracks and keys"
+
+if command -v ffmpeg &>/dev/null; then
+    out=$(SUBTOOL="$SUBSYNC" "${BASH}" "$PROJECT_DIR/tests/data_safety.sh" 2>&1) && data_safety_status=0 || data_safety_status=$?
+    while IFS= read -r line; do
+        case "$line" in
+            "PASS "*) assert "${line#PASS }" 0 ;;
+            "FAIL "*) assert "${line#FAIL }" 1 ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <<< "$out"
+    assert_exit_code "data_safety.sh ran to its end" 0 "$data_safety_status"
+else
+    printf "  ${YELLOW}SKIP${NC}  the user's files, tracks and keys: ffmpeg not available\n"
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
 section "force-embed (multiple tracks)"
 
 if [[ -f "$_auto_video_defr" ]]; then

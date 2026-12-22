@@ -78,6 +78,13 @@ header() { { $QUIET && return; printf "\n${BOLD}${BLUE}── %s ──${NC}\n" 
 
 die() { err "$1"; exit 1; }
 
+# --dry-run: says what a command would write, and succeeds; fails in a normal run.
+# Usage: _dry_run "$output" && return 0
+_dry_run() {
+    $DRY_RUN || return 1
+    info "[dry-run] Would write: $1"
+}
+
 # Progress bar: progress <current> <total> [label]
 progress() {
     $QUIET && return || true
@@ -95,6 +102,7 @@ progress() {
 # Multi-language dispatch: if LANG_TARGET has commas, loop over each language
 # Usage: _multi_lang_dispatch <function_name> && return "$MULTI_LANG_RC"
 MULTI_LANG_RC=0
+WANT_DEFAULT_TRACK=true   # false for every language but the last one
 _multi_lang_dispatch() {
     local func="$1"
     [[ "$LANG_TARGET" != *,* ]] && return 1
@@ -104,14 +112,19 @@ _multi_lang_dispatch() {
     local saved_query="$SEARCH_QUERY" saved_imdb="$IMDB_ID" saved_season="$SEASON" saved_episode="$EPISODE"
     MULTI_LANG_RC=0
     IFS=',' read -ra _ml_langs <<< "$saved_lang"
+    # Spaces and a trailing comma aside, the language that ends up as the default track
+    _ml_last=$(tr -d ' ' <<< "$saved_lang" | sed 's/,*$//; s/.*,//')
     for _ml_lang in "${_ml_langs[@]}"; do
         _ml_lang=$(echo "$_ml_lang" | tr -d ' ')
         [[ -z "$_ml_lang" ]] && continue
         printf "\n${BOLD}${BLUE}── Language: %s ──${NC}\n" "$_ml_lang" >&2
         LANG_TARGET="$_ml_lang"
         SEARCH_QUERY="$saved_query"; IMDB_ID="$saved_imdb"; SEASON="$saved_season"; EPISODE="$saved_episode"
+        WANT_DEFAULT_TRACK=false
+        [[ "$_ml_lang" == "$_ml_last" ]] && WANT_DEFAULT_TRACK=true
         "$func" || { warn "Failed for language: $_ml_lang"; MULTI_LANG_RC=1; }
     done
+    WANT_DEFAULT_TRACK=true
     LANG_TARGET="$saved_lang"
     return 0
 }
@@ -623,6 +636,27 @@ search_all_sources() {
     return 1
 }
 
+# Search in the fallback languages, the first that has something wins.
+# Usage: _search_fallback <query> <target> [imdb] [season] [episode]
+# Sets FALLBACK_LANG and FALLBACK_RESULTS. Same status as search_all_sources: 2 when
+# nothing was found and one of the searches failed.
+FALLBACK_LANG="" FALLBACK_RESULTS=""
+_search_fallback() {
+    local query="$1" target="$2" imdb="${3:-}" season="${4:-}" episode="${5:-}"
+    local fl rc failed=false fb_langs
+    IFS=',' read -ra fb_langs <<< "$FALLBACK_LANGS"
+    for fl in "${fb_langs[@]}"; do
+        fl=$(echo "$fl" | tr -d ' ')
+        [[ "$fl" == "$target" ]] && continue
+        rc=0
+        FALLBACK_RESULTS=$(search_all_sources "$query" "$fl" "$imdb" "$season" "$episode" 2>/dev/null) || rc=$?
+        [[ $rc -eq 0 ]] && { FALLBACK_LANG="$fl"; return 0; }
+        [[ $rc -eq 2 ]] && failed=true
+    done
+    $failed && return 2
+    return 1
+}
+
 # ── Interactive selection ─────────────────────────────────────────────────────
 select_subtitle() {
     local results="$1"
@@ -665,13 +699,6 @@ select_subtitle() {
         return 0  # don't proceed to download in JSON mode
     fi
 
-    # Auto-select first result
-    if $AUTO_SELECT; then
-        debug "Auto-select: first result"
-        echo "${entries[0]}"
-        return 0
-    fi
-
     # Dry-run: just display results (to stderr so $() capture doesn't swallow them)
     if $DRY_RUN; then
         header "Subtitles found" >&2
@@ -683,6 +710,13 @@ select_subtitle() {
             printf "  ${BOLD}%2d${NC}) [${CYAN}%-15s${NC}] %s ${YELLOW}(%s DL)${NC}\n" "$((j+1))" "$src_name" "$name" "$downloads" >&2
         done
         return 1
+    fi
+
+    # Auto-select first result
+    if $AUTO_SELECT; then
+        debug "Auto-select: first result"
+        echo "${entries[0]}"
+        return 0
     fi
 
     # Interactive selection (display to stderr so $() capture doesn't swallow them)
@@ -1706,6 +1740,7 @@ translate_local_file() {
     bname=$(basename "$input" | sed 's/\.[^.]*$//')
     local ext="${input##*.}"
     local output="${OUTPUT_DIR}/${bname}.${target_lang}.${ext}"
+    _dry_run "$output" && return 0
 
     translate_subtitle "$input" "$output" "$src_lang" "$target_lang" "$provider"
 }
@@ -1792,10 +1827,10 @@ ${BOLD}OPTIONS${NC}
     --max-parallel <n>        Max parallel translation chunks (default: 3 LLM, 8 google)
     --resume                  Resume batch from previous state (skip already-completed files)
     --keep-files              Keep the subtitle files auto creates (default: removed once
-                              embedded; files that were already there are never removed)
+                              embedded; files that were already there are never removed nor changed)
     --mix-translate           Force mix to translate target subtitle instead of searching/downloading
     --auto                    Automatically select most downloaded result
-    --dry-run                 Display results without downloading
+    --dry-run                 Show what would be done or written, without writing anything
     --json                    JSON output (for integration with other tools)
     --verbose                 Display debug info
     --quiet                   Silent mode (errors only)
@@ -1954,6 +1989,7 @@ cmd_config() {
         local key="$CONFIG_KEY" value="$CONFIG_VALUE"
         [[ -z "$key" ]] && die "Usage: subtool config set <KEY> <VALUE>"
         [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Invalid config key: $key"
+        _dry_run "$CONFIG_FILE ($key)" && return 0
         # The file is sourced: escape what is special between double quotes
         local escaped="$value"
         escaped="${escaped//\\/\\\\}"
@@ -2200,6 +2236,7 @@ cmd_get() {
         local output="${OUTPUT_DIR}/${safe_name}.${LANG_TARGET}.srt"
         header "subtool get (URL)"
         info "URL: $SUBTITLE_URL"
+        _dry_run "$output" && return 0
         if download_from_url "$SUBTITLE_URL" "$output"; then
             log "Saved: $output"
             return 0
@@ -2282,7 +2319,9 @@ cmd_get() {
                     safe_name=$(echo "${PARSED_TITLE:-imdb}_${ep_str}" | tr ' /' '_' | tr -cd '[:alnum:]._-')
                     local output="${season_dir}/${safe_name}.${LANG_TARGET}.srt"
 
-                    if download_subtitle "$first" "$output" 2>/dev/null; then
+                    if _dry_run "$output"; then
+                        ((success++)) || true
+                    elif download_subtitle "$first" "$output" 2>/dev/null; then
                         log "$ep_str: $output"
                         ((success++)) || true
                     else
@@ -2290,25 +2329,18 @@ cmd_get() {
                         ((fail++)) || true
                     fi
                 elif $FORCE_TRANSLATE; then
-                    local fallback_found=false fallback_lang="" fallback_results=""
-                    IFS=',' read -ra fb_langs <<< "$FALLBACK_LANGS"
-                    for fl in "${fb_langs[@]}"; do
-                        fl=$(echo "$fl" | tr -d ' ')
-                        [[ "$fl" == "$LANG_TARGET" ]] && continue
-                        if fallback_results=$(search_all_sources "$PARSED_TITLE" "$fl" "$PARSED_IMDB" "$PARSED_SEASON" "$ep" 2>/dev/null); then
-                            fallback_lang="$fl"
-                            fallback_found=true
-                            break
-                        fi
-                    done
-                    if $fallback_found; then
-                        local first
-                        first=$(echo "$fallback_results" | head -1)
+                    local fallback_rc=0
+                    _search_fallback "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$ep" || fallback_rc=$?
+                    if [[ $fallback_rc -eq 0 ]]; then
+                        local first fallback_lang="$FALLBACK_LANG"
+                        first=$(echo "$FALLBACK_RESULTS" | head -1)
                         local safe_name
                         safe_name=$(echo "${PARSED_TITLE:-imdb}_${ep_str}" | tr ' /' '_' | tr -cd '[:alnum:]._-')
                         local tmp_src="${CACHE_DIR}/${safe_name}.${fallback_lang}.srt"
                         local output="${season_dir}/${safe_name}.${LANG_TARGET}.srt"
-                        if download_subtitle "$first" "$tmp_src" 2>/dev/null; then
+                        if _dry_run "$output (translated from $fallback_lang)"; then
+                            ((translated++)) || true
+                        elif download_subtitle "$first" "$tmp_src" 2>/dev/null; then
                             if translate_subtitle "$tmp_src" "$output" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER" 2>/dev/null; then
                                 log "$ep_str: translated ($fallback_lang->$LANG_TARGET)"
                                 ((translated++)) || true
@@ -2321,7 +2353,11 @@ cmd_get() {
                             ((fail++)) || true
                         fi
                     else
-                        warn "$ep_str: nothing found"
+                        if [[ $fallback_rc -eq 2 ]]; then
+                            warn "$ep_str: search failed in a fallback language, source unreachable"
+                        else
+                            warn "$ep_str: nothing found"
+                        fi
                         ((fail++)) || true
                     fi
                 else
@@ -2331,7 +2367,7 @@ cmd_get() {
             done
 
             header "Result"
-            log "Downloaded: $success | Translated: $translated | Failed: $fail"
+            log "$($DRY_RUN && echo "To download" || echo "Downloaded"): $success | Translated: $translated | Failed: $fail"
             log "Directory: $season_dir"
             [[ $fail -eq 0 ]] || return 1
             ;;
@@ -2393,26 +2429,13 @@ cmd_search() {
 
         if $FORCE_TRANSLATE; then
             info "Attempting fallback: searching in other languages then AI translation..."
-            local fallback_found=false
-            local fallback_lang=""
-            local fallback_results=""
+            local fallback_rc=0
+            _search_fallback "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$EPISODE" || fallback_rc=$?
 
-            IFS=',' read -ra fb_langs <<< "$FALLBACK_LANGS"
-            for fl in "${fb_langs[@]}"; do
-                fl=$(echo "$fl" | tr -d ' ')
-                [[ "$fl" == "$LANG_TARGET" ]] && continue
-                info "Trying '$fl'..."
-                if fallback_results=$(search_all_sources "$query" "$fl" "$IMDB_ID" "$SEASON" "$EPISODE" 2>/dev/null); then
-                    fallback_lang="$fl"
-                    fallback_found=true
-                    log "Subtitles found in '$fl'!"
-                    break
-                fi
-            done
-
-            if $fallback_found; then
-                local selected
-                if selected=$(select_subtitle "$fallback_results"); then
+            if [[ $fallback_rc -eq 0 ]]; then
+                local selected fallback_lang="$FALLBACK_LANG"
+                log "Subtitles found in '$fallback_lang'!"
+                if selected=$(select_subtitle "$FALLBACK_RESULTS"); then
                     local name
                     name=$(echo "$selected" | jq -r '.name // "subtitle"')
                     local safe_name
@@ -2430,7 +2453,12 @@ cmd_search() {
                         err "Download failed"
                         return 1
                     fi
+                elif ! $DRY_RUN; then
+                    return 1
                 fi
+            elif [[ $fallback_rc -eq 2 ]]; then
+                err "Search failed: a source could not be reached (this doesn't mean there are no subtitles)"
+                return 1
             else
                 err "No subtitles found in any language ($FALLBACK_LANGS)"
                 return 1
@@ -2496,7 +2524,9 @@ cmd_batch() {
             safe_name=$(echo "${query:-imdb}_${ep_str}" | tr ' /' '_' | tr -cd '[:alnum:]._-')
             local output="${season_dir}/${safe_name}.${LANG_TARGET}.srt"
 
-            if download_subtitle "$first" "$output" 2>/dev/null; then
+            if _dry_run "$output"; then
+                ((success++)) || true
+            elif download_subtitle "$first" "$output" 2>/dev/null; then
                 log "$ep_str: $output"
                 ((success++)) || true
             else
@@ -2505,28 +2535,21 @@ cmd_batch() {
             fi
         elif $FORCE_TRANSLATE; then
             # Fallback: search in other languages and translate
-            local fallback_found=false fallback_lang="" fallback_results=""
-            IFS=',' read -ra fb_langs <<< "$FALLBACK_LANGS"
-            for fl in "${fb_langs[@]}"; do
-                fl=$(echo "$fl" | tr -d ' ')
-                [[ "$fl" == "$LANG_TARGET" ]] && continue
-                if fallback_results=$(search_all_sources "$query" "$fl" "$IMDB_ID" "$SEASON" "$ep" 2>/dev/null); then
-                    fallback_lang="$fl"
-                    fallback_found=true
-                    break
-                fi
-            done
+            local fallback_rc=0
+            _search_fallback "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$ep" || fallback_rc=$?
 
-            if $fallback_found; then
+            if [[ $fallback_rc -eq 0 ]]; then
                 fail=$((fail + missing)); missing=0
-                local first
-                first=$(echo "$fallback_results" | head -1)
+                local first fallback_lang="$FALLBACK_LANG"
+                first=$(echo "$FALLBACK_RESULTS" | head -1)
                 local safe_name
                 safe_name=$(echo "${query:-imdb}_${ep_str}" | tr ' /' '_' | tr -cd '[:alnum:]._-')
                 local tmp_src="${CACHE_DIR}/${safe_name}.${fallback_lang}.srt"
                 local output="${season_dir}/${safe_name}.${LANG_TARGET}.srt"
 
-                if download_subtitle "$first" "$tmp_src" 2>/dev/null; then
+                if _dry_run "$output (translated from $fallback_lang)"; then
+                    ((translated++)) || true
+                elif download_subtitle "$first" "$tmp_src" 2>/dev/null; then
                     if translate_subtitle "$tmp_src" "$output" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER" 2>/dev/null; then
                         log "$ep_str: translated ($fallback_lang->$LANG_TARGET)"
                         ((translated++)) || true
@@ -2539,26 +2562,26 @@ cmd_batch() {
                     warn "$ep_str: fallback download failed"
                     ((fail++)) || true
                 fi
+            elif [[ $fallback_rc -eq 2 ]]; then
+                warn "$ep_str: search failed in a fallback language, source unreachable"
+                ((fail++)) || true
             else
                 warn "$ep_str: nothing found in any language"
                 ((missing++)) || true
             fi
         else
-            # Episode not found = probable end of season
-            if [[ $success -eq 0 && $ep -le 3 ]]; then
-                warn "$ep_str: not found"
-                ((fail++)) || true
-            else
-                info "$ep_str: not found (probable end of season)"
-                break
-            fi
+            # The end of the season, unless a later episode is found
+            warn "$ep_str: not found"
+            ((missing++)) || true
+            [[ $success -eq 0 && $ep -gt 3 ]] && break
         fi
         progress "$ep" "$max_ep" "Batch"
     done
 
-    [[ $((success + translated)) -gt 0 ]] || fail=$((fail + missing))
+    [[ $((success + translated)) -gt 0 ]] || { fail=$((fail + missing)); missing=0; }
     header "Result"
-    log "Downloaded: $success | Translated: $translated | Failed: $fail"
+    [[ $missing -gt 0 ]] && info "Last $missing episode(s) not found: probable end of the season"
+    log "$($DRY_RUN && echo "To download" || echo "Downloaded"): $success | Translated: $translated | Failed: $fail"
     log "Directory: $season_dir"
     [[ $fail -eq 0 ]]
 }
@@ -2658,21 +2681,13 @@ cmd_scan() {
 
         # Fallback: try other languages + translate
         if ! $found && $FORCE_TRANSLATE; then
-            local fallback_found=false fallback_lang="" fallback_results=""
-            IFS=',' read -ra fb_langs <<< "$FALLBACK_LANGS"
-            for fl in "${fb_langs[@]}"; do
-                fl=$(echo "$fl" | tr -d ' ')
-                [[ "$fl" == "$LANG_TARGET" ]] && continue
-                if fallback_results=$(search_all_sources "$PARSED_TITLE" "$fl" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null); then
-                    fallback_lang="$fl"
-                    fallback_found=true
-                    break
-                fi
-            done
+            local fallback_rc=0
+            _search_fallback "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" || fallback_rc=$?
+            [[ $fallback_rc -eq 2 ]] && warn "Search failed in a fallback language, source unreachable"
 
-            if $fallback_found; then
-                local first
-                first=$(echo "$fallback_results" | head -1)
+            if [[ $fallback_rc -eq 0 ]]; then
+                local first fallback_lang="$FALLBACK_LANG"
+                first=$(echo "$FALLBACK_RESULTS" | head -1)
                 local tmp_src="${CACHE_DIR}/scan_tmp_$$.${fallback_lang}.srt"
                 if download_subtitle "$first" "$tmp_src" 2>/dev/null; then
                     if translate_subtitle "$tmp_src" "$srt_path" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER" 2>/dev/null; then
@@ -2746,6 +2761,13 @@ cmd_auto() {
     $AUTO_EMBED && do_embed=true
     [[ "${NO_EMBED:-false}" == "true" ]] && do_embed=false
 
+    # A language can't be mixed with itself: `-l fr,de --mix de` only mixes the French
+    local MIX_MODE="$MIX_MODE"
+    if $MIX_MODE && [[ "$MIX_LANG" == "$target" ]]; then
+        warn "Mix: --mix $MIX_LANG is the target language, nothing to mix"
+        MIX_MODE=false
+    fi
+
     # Parse skip-steps into a lookup string
     local _skip=",$SKIP_STEPS,"
 
@@ -2767,6 +2789,7 @@ cmd_auto() {
 
     local success=0 fail=0 skip=0 total=0
     EMBED_FAILURES=0
+    INCOMPLETE=0
 
     # Batch resume: track completed files in directory/playlist mode
     local batch_state=""
@@ -2774,7 +2797,9 @@ cmd_auto() {
     $do_embed && [[ "$_skip" != *",embed,"* ]] && embedding=true
     if [[ "$mode" == "dir" ]]; then
         batch_state="${SCAN_DIR}/.subtool_batch_state"
-        if $NO_RESUME && [[ -f "$batch_state" ]]; then
+        if $NO_RESUME && $DRY_RUN; then
+            batch_state=""
+        elif $NO_RESUME && [[ -f "$batch_state" ]]; then
             rm -f "$batch_state"
             info "Batch state cleared (re-processing all)"
         fi
@@ -2830,6 +2855,7 @@ cmd_auto() {
             [[ -f "$own_file" ]] && AUTO_OWN_FILES+=("$own_file")
         done
         _LAST_EMBED_OK=true
+        _LAST_COMPLETE=true
         SHIFT_NOTES=$'\n'
 
         # Batch resume: skip already-completed files. The same file name can
@@ -2849,7 +2875,7 @@ cmd_auto() {
             if $DRY_RUN; then
                 :
             elif $embedding || $MIX_MODE; then
-                work_srt=$(_work_copy "$target_srt")
+                work_srt=$(_work_copy "$target_srt") || { ((fail++)) || true; continue; }
                 _auto_align "$video_file" "$work_srt" "$target"
             else
                 info "Kept as it is: $(basename "$target_srt") (to resync it: subtool autosync, subtool sync)"
@@ -2868,13 +2894,13 @@ cmd_auto() {
                     else
                         mix_embed_title="Mix $(_lang_title "$target")-$(_lang_title "$_ml")"
                     fi
-                }
+                } || _auto_incomplete "$base_name: the bilingual subtitle could not be made"
             fi
             if $embedding; then
                 $DRY_RUN || { _auto_embed_with_mix "$video_file" "$work_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" || true; \
                     [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"; \
                     [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"; \
-                    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"; }
+                    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && $_LAST_COMPLETE && echo "$batch_key" >> "$batch_state"; }
             fi
             ((skip++)) || true
             continue
@@ -2896,9 +2922,11 @@ cmd_auto() {
             if own_track=$(_find_own_stream "$video_file" "$target" "$(_lang_title "$target")"); then
                 embedded_idx="${own_track%% *}"
                 embedded_shift="${own_track#* }"
-                # An earlier run did it, with the same shift: nothing left to do
+                # An earlier run did it, with the same shift: nothing left to do, unless
+                # another track became the default since
                 if $embedding && ! $KEEP_FILES && ! $MIX_MODE && ! $STRIP_EXISTING &&
-                    [[ -z "$AUTO_SYNC_SHIFT" || "$(_shift_ms "$AUTO_SYNC_SHIFT")" == "$embedded_shift" ]]; then
+                    [[ -z "$AUTO_SYNC_SHIFT" || "$(_shift_ms "$AUTO_SYNC_SHIFT")" == "${embedded_shift%%:*}" ]] &&
+                    { ! $WANT_DEFAULT_TRACK || _is_default_stream "$video_file" "$embedded_idx"; }; then
                     info "Already embedded by an earlier run: $(basename "$video_file")"
                     [[ -n "$batch_state" ]] && ! $DRY_RUN && echo "$batch_key" >> "$batch_state"
                     ((skip++)) || true
@@ -2968,7 +2996,7 @@ cmd_auto() {
                             else
                                 mix_embed_title="Mix $(_lang_title "$target")-$(_lang_title "$_ml")"
                             fi
-                        }
+                        } || _auto_incomplete "$base_name: the bilingual subtitle could not be made"
                     fi
                     if $do_embed && [[ "$_skip" != *",embed,"* ]]; then
                         _auto_embed_with_mix "$video_file" "$target_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" && \
@@ -3057,7 +3085,7 @@ cmd_auto() {
                                 else
                                     mix_embed_title="Mix $(_lang_title "$target")-$(_lang_title "$_ml")"
                                 fi
-                            }
+                            } || _auto_incomplete "$base_name: the bilingual subtitle could not be made"
                         fi
                         if $do_embed && [[ "$_skip" != *",embed,"* ]]; then
                             _auto_embed_with_mix "$video_file" "$target_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" && \
@@ -3076,8 +3104,10 @@ cmd_auto() {
             for fl in "${fb_langs[@]}"; do
                 fl=$(echo "$fl" | tr -d ' ')
                 [[ "$fl" == "$target" ]] && continue
-                local fb_results=""
-                if fb_results=$(search_all_sources "$PARSED_TITLE" "$fl" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null); then
+                local fb_results="" fb_rc=0
+                fb_results=$(search_all_sources "$PARSED_TITLE" "$fl" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null) || fb_rc=$?
+                [[ $fb_rc -eq 2 ]] && warn "Subtitle search failed in '$fl', source unreachable"
+                if [[ $fb_rc -eq 0 ]]; then
                     local first
                     first=$(echo "$fb_results" | head -1)
                     if [[ -n "$first" ]]; then
@@ -3087,7 +3117,8 @@ cmd_auto() {
                             existing_lang="$fl"
                             break
                         fi
-                        local dl_path="${dir_name}/${name_no_ext}.${fl}.srt"
+                        local dl_path
+                        dl_path=$(_new_file "${dir_name}/${name_no_ext}.${fl}.srt")
                         if download_subtitle "$first" "$dl_path" 2>/dev/null; then
                             log "Downloaded ($fl): $(basename "$dl_path")"
                             existing_srt="$dl_path"
@@ -3176,7 +3207,7 @@ cmd_auto() {
                                 else
                                     mix_embed_title="Mix $(_lang_title "$target")-$(_lang_title "$_ml")"
                                 fi
-                            }
+                            } || _auto_incomplete "$base_name: the bilingual subtitle could not be made"
                         fi
                         if $do_embed && [[ "$_skip" != *",embed,"* ]]; then
                             _auto_embed_with_mix "$video_file" "$target_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" && \
@@ -3188,7 +3219,8 @@ cmd_auto() {
                         continue
                     else
                         # Transcribed in different language — pass to translation step
-                        local tr_path="${dir_name}/${name_no_ext}.${tr_lang}.srt"
+                        local tr_path
+                        tr_path=$(_new_file "${dir_name}/${name_no_ext}.${tr_lang}.srt")
                         mv "$transcribed_srt" "$tr_path"
                         existing_srt="$tr_path"
                         existing_lang="$tr_lang"
@@ -3222,14 +3254,16 @@ cmd_auto() {
                 _normalize_srt_for_mix "$target_srt" || true
                 # ── Step 4a: Also sync existing_srt so both drop the same blocks ──
                 if $MIX_MODE; then
-                    existing_srt=$(_work_copy "$existing_srt")
+                    existing_srt=$(_work_copy "$existing_srt") || {
+                        _auto_incomplete "$base_name: neither mixed nor embedded"
+                        continue
+                    }
                     _auto_align "$video_file" "$existing_srt" "$existing_lang"
                 fi
                 $MIX_MODE && _normalize_srt_for_mix "$existing_srt" || true
                 # ── Step 4b: Mix using SYNCED target_srt timestamps ──
                 local mix_file="" mix_embed_title=""
                 if $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
-                    local mix_output="${dir_name}/${name_no_ext}.mix.srt"
                     local src_lang="${existing_lang:-}"
                     # Default: target lang on top (normal), source/learning lang on bottom (italic).
                     local do_swap=false
@@ -3249,9 +3283,8 @@ cmd_auto() {
                         _tx_mode="timestamp"
                         debug "Mix (translate path): block counts differ ($_t_blocks vs $_s_blocks) — timestamp mode" || true
                     fi
-                    _mix_subtitles "$target_srt" "$existing_srt" "$mix_output" "$do_swap" "$_tx_mode"
-                    log "Mixed: $(basename "$mix_output")"
-                    mix_file="$mix_output"
+                    mix_file=$(_write_mix "${dir_name}/${name_no_ext}" "$target_srt" "$existing_srt" "$do_swap" "$_tx_mode") ||
+                        _auto_incomplete "$base_name: the bilingual subtitle could not be made"
                     if [[ -n "$src_lang" ]]; then
                         if [[ "$do_swap" == "true" ]]; then
                             mix_embed_title="Mix $(_lang_title "$src_lang")-$(_lang_title "$target")"
@@ -3292,7 +3325,8 @@ cmd_auto() {
     header "Auto result"
     log "Total: $total | OK: $success | Skips: $skip | Failed: $fail"
     [[ $EMBED_FAILURES -gt 0 ]] && warn "$EMBED_FAILURES video(s) could not be written: the subtitles are next to them"
-    [[ $fail -eq 0 && $EMBED_FAILURES -eq 0 ]]
+    [[ $INCOMPLETE -gt 0 ]] && warn "$INCOMPLETE step(s) could not be done, see above"
+    [[ $fail -eq 0 && $EMBED_FAILURES -eq 0 && $INCOMPLETE -eq 0 ]]
 }
 
 # Helper for auto-cleanup (remove the SRT files this run created, after a
@@ -3300,12 +3334,11 @@ cmd_auto() {
 AUTO_OWN_FILES=()
 _auto_cleanup() {
     $KEEP_FILES && return 0
+    $_LAST_EMBED_OK || return 0
     local files_to_remove=("$@")
-    local f own_file
+    local f
     for f in "${files_to_remove[@]}"; do
-        for own_file in ${AUTO_OWN_FILES[@]+"${AUTO_OWN_FILES[@]}"}; do
-            [[ "$f" == "$own_file" ]] && continue 2
-        done
+        _is_own_file "$f" && continue
         if [[ -f "$f" ]]; then
             rm -f "$f"
             debug "Cleanup: removed $(basename "$f")" || true
@@ -3313,27 +3346,78 @@ _auto_cleanup() {
     done
 }
 
-# A copy to work on when the file belongs to the user, the file itself otherwise.
-_work_copy() {
-    local file="$1" own_file
+# Was this file there before this run?
+_is_own_file() {
+    local own_file
     for own_file in ${AUTO_OWN_FILES[@]+"${AUTO_OWN_FILES[@]}"}; do
-        [[ "$file" == "$own_file" ]] || continue
-        local dir="$CACHE_DIR/auto_$$"
-        if mkdir -p "$dir" && cp "$file" "$dir/"; then
-            echo "$dir/$(basename "$file")"
-            return 0
+        [[ "$1" == "$own_file" ]] && return 0
+    done
+    return 1
+}
+
+# A copy to work on when the file belongs to the user, the file itself otherwise.
+# Fails when the copy can't be made: the file itself must not be used then.
+_work_copy() {
+    local file="$1"
+    _is_own_file "$file" || { echo "$file"; return 0; }
+    local dir="$CACHE_DIR/auto_$$"
+    if mkdir -p "$dir" && cp "$file" "$dir/"; then
+        echo "$dir/$(basename "$file")"
+        return 0
+    fi
+    err "Cannot copy $(basename "$file") to $dir: nothing is done with it"
+    return 1
+}
+
+# Where auto can write a subtitle: the usual name, or a numbered one ("movie.mix-2.srt")
+# when the user has a file of that name.
+_new_file() {
+    local file="$1" n=2
+    if _is_own_file "$file"; then
+        while [[ -e "${1%.srt}-$n.srt" ]]; do n=$((n + 1)); done
+        file="${1%.srt}-$n.srt"
+        info "$(basename "$1") is kept as it is: writing $(basename "$file")"
+    fi
+    echo "$file"
+}
+
+# Write the bilingual file of a video, prints its path.
+# Usage: _write_mix <video path without extension> <primary> <secondary> <swap> <mode>
+_write_mix() {
+    local stem="$1" output own_file
+    output=$(_new_file "$stem.mix.srt")
+    _mix_subtitles "$2" "$3" "$output" "$4" "$5"
+    [[ -s "$output" ]] || { rm -f "$output"; err "The mix is empty"; return 1; }
+    # An earlier run may have written the very same one
+    for own_file in "$stem.mix.srt" "$stem".mix-*.srt; do
+        if [[ "$own_file" != "$output" ]] && cmp -s "$own_file" "$output"; then
+            rm -f "$output"; output="$own_file"
+            break
         fi
     done
-    echo "$file"
+    log "Mixed: $(basename "$output")"
+    echo "$output"
+}
+
+# A step that was asked for could not be done: the run goes on, and ends with a failure.
+INCOMPLETE=0
+_LAST_COMPLETE=true
+_auto_incomplete() {
+    warn "$1"
+    _LAST_COMPLETE=false
+    INCOMPLETE=$((INCOMPLETE + 1))
 }
 
 # ── The constant shift is applied once ──
 # A track embedded by auto says which shift it holds, in its handler name: the one
 # tag that both MKV and MP4 keep. Example: "French [subtool -2000]".
 # A subtitle file can't say it, so shifted files are listed in SHIFTED_LIST, by
-# checksum: "<cksum> <size> <ms>".
+# checksum: "<cksum> <size> <mark>".
+# A shift that would start a cue before 0 loses that cue's timing, so the subtitle is
+# first copied to UNSHIFTED_DIR. The mark is "<ms>", or "<ms>:<name of the copy>".
 SHIFTED_LIST="$CONFIG_DIR/shifted"
-SHIFT_NOTES=$'\n'   # this run's: "<ms> <file>" lines, newest first
+UNSHIFTED_DIR="$CONFIG_DIR/unshifted"
+SHIFT_NOTES=$'\n'   # this run's: "<mark> <file>" lines, newest first
 
 # "+0500" -> 500, "" -> 0
 _shift_ms() {
@@ -3347,15 +3431,57 @@ _shift_ms() {
 }
 
 _note_shift() {
-    local file="$1" ms line
-    ms=$(_shift_ms "$2")
-    SHIFT_NOTES=$'\n'"$ms $file$SHIFT_NOTES"
-    [[ "$ms" != "0" && -f "$file" ]] || return 0
-    line="$(cksum < "$file") $ms"
+    local file="$1" mark line
+    mark=$(_shift_ms "${2%%:*}")
+    [[ "$mark" != "0" && "$2" == *:* ]] && mark+=":${2#*:}"
+    SHIFT_NOTES=$'\n'"$mark $file$SHIFT_NOTES"
+    [[ "$mark" != "0" && -f "$file" ]] || return 0
+    line="$(cksum < "$file") $mark"
     grep -qFx -- "$line" "$SHIFTED_LIST" 2>/dev/null || echo "$line" >> "$SHIFTED_LIST"
 }
 
-# Prints the shift a file already holds, or fails when it was never aligned by auto.
+# Shift a subtitle that holds no shift, and note it. When cues would start before 0,
+# keep the subtitle as it is now: it is the only way back.
+_apply_shift() {
+    local file="$1" ms mark first
+    ms=$(_shift_ms "$2"); mark="$ms"
+    if [[ "$ms" == -* ]]; then
+        first=$(awk '/^([0-9]+:)?[0-9][0-9]:[0-9][0-9][,.][0-9][0-9][0-9] -->/ {
+            n = split($1, a, /[:,.]/)
+            t = (n == 4 ? a[1]*3600000 : 0) + a[n-2]*60000 + a[n-1]*1000 + a[n]
+            if (min == "" || t < min) min = t
+        } END { print min }' "$file")
+        if [[ -n "$first" && "$first" -lt "${ms#-}" ]]; then
+            local copy
+            copy=$(cksum < "$file" | tr -s ' ' '-')
+            mkdir -p "$UNSHIFTED_DIR" && cp "$file" "$UNSHIFTED_DIR/$copy.srt" || {
+                _auto_incomplete "Cannot keep the original timing in $UNSHIFTED_DIR: $(basename "$file") is not shifted"
+                return 1
+            }
+            mark="$ms:$copy"
+        fi
+    fi
+    _shift_srt_inplace "$file" "$ms" || return 1
+    _note_shift "$file" "$mark"
+}
+
+# Go from the shift a subtitle holds (its mark) to another one.
+_change_shift() {
+    local file="$1" held="$2" want="$3" copy=""
+    [[ "$held" == *:* ]] && copy="$UNSHIFTED_DIR/${held#*:}.srt"
+    if [[ -n "$copy" && -s "$copy" ]]; then
+        cp "$copy" "$file" || return 1
+        held=0
+    elif [[ "$held" == -* ]] && grep -q '^00:00:00[,.]000 -->' "$file"; then
+        warn "The shift of ${held%%:*}ms moved the first cues to 0 and their timing was not kept: check them"
+    fi
+    held="${held%%:*}"
+    # Back to no shift at all first, so that the way back is kept for the new one too
+    if [[ "$held" != "0" ]]; then _shift_srt_inplace "$file" "$((-held))" || return 1; fi
+    if [[ "$want" == "0" ]]; then _note_shift "$file" 0; else _apply_shift "$file" "$want"; fi
+}
+
+# Prints the shift mark of a file, or fails when it was never aligned by auto.
 _shift_of() {
     local file="$1" ms name sum
     while read -r ms name; do
@@ -3372,13 +3498,13 @@ _shift_of() {
 _auto_align() {
     local video="$1" sub="$2" lang="$3" held want
     if held=$(_shift_of "$sub"); then
-        want="$held"
+        want="${held%%:*}"
         [[ -n "$AUTO_SYNC_SHIFT" ]] && want=$(_shift_ms "$AUTO_SYNC_SHIFT")
-        if [[ "$want" != "$held" ]] && _shift_srt_inplace "$sub" "$((want - held))"; then
-            log "Sync: shift changed from ${held}ms to ${want}ms"
-            held="$want"
+        if [[ "$want" == "${held%%:*}" ]]; then
+            _note_shift "$sub" "$held"
+        elif _change_shift "$sub" "$held" "$want"; then
+            log "Sync: shift changed from ${held%%:*}ms to ${want}ms"
         fi
-        _note_shift "$sub" "$held"
     elif [[ ",${SKIP_STEPS:-}," != *",sync,"* ]]; then
         _auto_sync "$video" "$sub" "$lang"
     else
@@ -3393,7 +3519,7 @@ _auto_done() {
     while read -r ms name; do
         [[ -n "$name" && -f "$name" ]] && _note_shift "$name" "$ms"
     done <<< "$SHIFT_NOTES"
-    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && $_LAST_COMPLETE && echo "$batch_key" >> "$batch_state"
     return 0
 }
 
@@ -3478,7 +3604,8 @@ _auto_mix() {
             if _mix_results=$(search_all_sources "$PARSED_TITLE" "$_effective_mix_lang" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null); then
                 _mix_url=$(echo "$_mix_results" | head -1)
                 if [[ -n "$_mix_url" ]]; then
-                    local _mix_dl="${dir_name}/${name_no_ext}.${_effective_mix_lang}.srt"
+                    local _mix_dl
+                    _mix_dl=$(_new_file "${dir_name}/${name_no_ext}.${_effective_mix_lang}.srt")
                     if download_subtitle "$_mix_url" "$_mix_dl" 2>/dev/null && [[ -s "$_mix_dl" ]]; then
                         log "Downloaded ($_effective_mix_lang) for mix: $(basename "$_mix_dl")"
                         mix_source="$_mix_dl"
@@ -3495,7 +3622,8 @@ _auto_mix() {
 
     # Priority 5: translate target subtitle into the mix language (fallback, or forced via --mix-translate)
     if [[ -z "$mix_source" && -n "$_effective_mix_lang" && -f "$target_srt" ]]; then
-        local _mix_translated="${dir_name}/${name_no_ext}.${_effective_mix_lang}.srt"
+        local _mix_translated
+        _mix_translated=$(_new_file "${dir_name}/${name_no_ext}.${_effective_mix_lang}.srt")
         info "Translating $target -> $_effective_mix_lang for mix..."
         if translate_subtitle "$target_srt" "$_mix_translated" "$target" "$_effective_mix_lang" "$AI_PROVIDER" 2>/dev/null; then
             if [[ -s "$_mix_translated" ]]; then
@@ -3513,11 +3641,11 @@ _auto_mix() {
     fi
 
     if [[ -z "$mix_source" ]]; then
-        debug "Mix: no source subtitle found (need a subtitle in another language)" || true
+        warn "Mix: no subtitle in another language (name one with --mix <lang>)"
         return 1
     fi
 
-    mix_source=$(_work_copy "$mix_source")
+    mix_source=$(_work_copy "$mix_source") || return 1
 
     # Sync mix_source against target_srt (subtitle-to-subtitle) for block alignment.
     # When sync succeeds, both files share the same timeline (including any
@@ -3540,7 +3668,6 @@ _auto_mix() {
     _normalize_srt_for_mix "$target_srt" || true
     _normalize_srt_for_mix "$mix_source" || true
 
-    local mix_output="${dir_name}/${name_no_ext}.mix.srt"
     # Default: target lang on top (normal), mix/learning lang on bottom (italic).
     # --swap reverses.
     local do_swap=false
@@ -3564,8 +3691,8 @@ _auto_mix() {
         debug "Mix: block counts differ ($_target_blocks vs $_mix_blocks) — using timestamp mode" || true
     fi
 
-    _mix_subtitles "$target_srt" "$mix_source" "$mix_output" "$do_swap" "$_mix_mode"
-    log "Mixed: $(basename "$mix_output")"
+    local mix_output
+    mix_output=$(_write_mix "${dir_name}/${name_no_ext}" "$target_srt" "$mix_source" "$do_swap" "$_mix_mode") || return 1
 
     # Output lang|mix_path|source_path — caller embeds all three and handles cleanup
     echo "${mix_lang}|${mix_output}|${mix_source}"
@@ -3600,10 +3727,18 @@ _iso639_2_to_lang() {
 
 # jq: what a subtitle stream says of the run that embedded it, {t: title, s: shift},
 # or nothing for a track that auto did not add.
-_OWN_TRACK_JQ='((.tags.handler_name // .tags.HANDLER_NAME // "") | capture("^(?<t>.*) \\[subtool (?<s>-?[0-9]+)\\]$"))'
+_OWN_TRACK_JQ='((.tags.handler_name // .tags.HANDLER_NAME // "") | capture("^(?<t>.*) \\[subtool (?<s>-?[0-9]+(:[0-9-]+)?)\\]$"))'
+
+# Helper: is this subtitle track the one players show, with no other default or
+# forced track to compete with it?
+_is_default_stream() {
+    ffprobe -v quiet -print_format json -show_streams -select_streams s "$1" 2>/dev/null |
+        jq -e --argjson i "$2" 'all(.streams[]; if .index == $i then .disposition.default == 1
+            else .disposition.default == 0 and .disposition.forced == 0 end)' >/dev/null 2>&1
+}
 
 # Helper: find the track an earlier auto run embedded, by language and title
-# Prints "<global stream index> <shift in ms>"
+# Prints "<global stream index> <shift mark>"
 _find_own_stream() {
     local video="$1" lang="$2" title="$3" found
     found=$(ffprobe -v quiet -print_format json -show_streams -select_streams s "$video" 2>/dev/null |
@@ -3733,7 +3868,7 @@ _auto_sync() {
         warn "ffsubsync not available — skip sync. Install: uvx ffsubsync"
         return 0
     fi
-    local synced="${sub%.srt}.synced.srt"
+    local synced="$CACHE_DIR/auto_$$.synced.srt"
 
     # Find best sync reference for target language:
     # 1. Extract embedded subtitle in same language (fast, accurate subtitle-to-subtitle sync)
@@ -3802,9 +3937,8 @@ _auto_sync() {
             *.[Ss][Rr][Tt]|*.[Aa][Ss][Ss]|*.[Ss][Ss][Aa]|*.[Vv][Tt][Tt]|*.[Ss][Uu][Bb])
                 _is_sub_ref=true ;;
         esac
-        if ! $_is_sub_ref && _shift_srt_inplace "$sub" "$AUTO_SYNC_SHIFT"; then
+        if ! $_is_sub_ref && _apply_shift "$sub" "$AUTO_SYNC_SHIFT"; then
             log "Sync: applied constant shift ${AUTO_SYNC_SHIFT}ms"
-            _note_shift "$sub" "$AUTO_SYNC_SHIFT"
         fi
     fi
     # Clean up extracted reference subtitle
@@ -3826,9 +3960,8 @@ _apply_sync_shift_only() {
     local sub="$1"
     [[ -n "$AUTO_SYNC_SHIFT" && "$AUTO_SYNC_SHIFT" != "0" ]] || return 0
     [[ -f "$sub" ]] || return 1
-    if _shift_srt_inplace "$sub" "$AUTO_SYNC_SHIFT"; then
+    if _apply_shift "$sub" "$AUTO_SYNC_SHIFT"; then
         log "Sync skipped — applied constant shift ${AUTO_SYNC_SHIFT}ms: $(basename "$sub")"
-        _note_shift "$sub" "$AUTO_SYNC_SHIFT"
     fi
 }
 
@@ -3970,6 +4103,15 @@ _detect_stream_lang() {
     echo "und"
 }
 
+# Subtitle codec for a video extension, in any case: MP4/M4V/MOV need mov_text,
+# MKV/others use srt
+_sub_codec() {
+    case "$1" in
+        [Mm][Pp]4|[Mm]4[Vv]|[Mm][Oo][Vv]) echo "mov_text" ;;
+        *) echo "srt" ;;
+    esac
+}
+
 # Helper for auto-embed (embed srt into video, replace original)
 STRIPPED_VIDEOS=$'\n'
 _auto_embed() {
@@ -3992,20 +4134,14 @@ _auto_embed() {
     # language of `-l fr,es` would remove the track the first one just added
     local strip_now="$STRIP_EXISTING"
     case "$STRIPPED_VIDEOS" in *$'\n'"$video"$'\n'*) strip_now=false ;; esac
-    [[ "$strip_now" == "true" ]] && STRIPPED_VIDEOS+="$video"$'\n'
+    # The tracks are left out of the new file in the same pass that adds the new one:
+    # the video is replaced once both are done, or not at all.
+    local map_args=(-map 0)
     if [[ "$strip_now" == "true" && "$sub_count" -gt 0 ]]; then
-        local vext_strip="${video##*.}"
-        local stripped_video="${video%.${vext_strip}}.stripped.${vext_strip}"
-        PARTIAL_VIDEO="$stripped_video"
         info "Stripping $sub_count existing subtitle track(s): $(basename "$video")"
-        if ffmpeg -v quiet -i "$video" -map 0 -map -0:s -c copy "$stripped_video" -y 2>/dev/null && [[ -s "$stripped_video" ]]; then
-            mv "$stripped_video" "$video"
-            sub_count=0
-            streams_json='{"streams":[]}'
-        else
-            warn "Strip failed, embedding alongside existing tracks"
-            rm -f "$stripped_video"
-        fi
+        map_args+=(-map -0:s)
+        sub_count=0
+        streams_json='{"streams":[]}'
     fi
 
     # Skip if video already has a subtitle stream (unless --force-embed)
@@ -4015,13 +4151,10 @@ _auto_embed() {
     fi
 
     local vext="${video##*.}"
-    local tmp_video="${video%.${vext}}.tmp.${vext}"
-    PARTIAL_VIDEO="$tmp_video"
-    # MP4/M4V need mov_text codec, MKV/others use srt
-    local sub_codec="srt"
-    case "$vext" in
-        mp4|m4v|mov) sub_codec="mov_text" ;;
-    esac
+    local tmp_video="${video%.${vext}}.tmp.$$.${vext}"
+    PARTIAL_FILE="$tmp_video"
+    local sub_codec
+    sub_codec=$(_sub_codec "$vext")
     info "Embed: $(basename "$sub") -> $(basename "$video") (codec: $sub_codec)"
 
     local lang_title
@@ -4034,7 +4167,6 @@ _auto_embed() {
 
     # The same track from an earlier run is replaced
     local sidx dropped=" " new_idx="$sub_count"
-    local map_args=(-map 0)
     for sidx in $(echo "$streams_json" | jq -r --arg l "$lang_iso" --arg t "$lang_title" \
         ".streams | to_entries[] | .key as \$k | .value | select(.tags.language == \$l) | $_OWN_TRACK_JQ | select(.t == \$t) | \$k" 2>/dev/null); do
         map_args+=(-map "-0:s:$sidx")
@@ -4080,7 +4212,8 @@ _auto_embed() {
     ffmpeg_cmd+=("$tmp_video" -y)
 
     if "${ffmpeg_cmd[@]}" 2>/dev/null && [[ -s "$tmp_video" ]]; then
-        mv "$tmp_video" "$video"
+        mv -f "$tmp_video" "$video" || { warn "Embed failed: $(basename "$video") can't be replaced"; rm -f "$tmp_video"; return 1; }
+        [[ "$strip_now" == "true" ]] && STRIPPED_VIDEOS+="$video"$'\n'
         log "Embed OK: $(basename "$video")"
         return 0
     else
@@ -4114,18 +4247,27 @@ _auto_embed_with_mix() {
     STRIP_EXISTING=false
     FORCE_EMBED=true
 
+    # The copy kept before a shift is the target's, not theirs
+    TRACK_SHIFT="${TRACK_SHIFT%%:*}"
+
     # Embed mix source language subtitle as additional track if available
+    local embedded=true
     if [[ -n "$source_srt" && -f "$source_srt" && -n "$source_lang" ]]; then
-        _auto_embed "$video" "$source_srt" "$source_lang" "" false
+        _auto_embed "$video" "$source_srt" "$source_lang" "" false || embedded=false
     fi
 
     # Embed mix subtitle as additional track if available
     if [[ -n "$mix_srt" && -f "$mix_srt" && -n "$mix_title" ]]; then
-        _auto_embed "$video" "$mix_srt" "mul" "$mix_title"
+        _auto_embed "$video" "$mix_srt" "mul" "$mix_title" || embedded=false
     fi
 
     STRIP_EXISTING="$_save_strip"
     FORCE_EMBED="$_save_force"
+    if ! $embedded; then
+        _LAST_EMBED_OK=false
+        ((EMBED_FAILURES++)) || true
+        return 1
+    fi
     info "Reopen the video in your player to load the updated subtitle tracks and default selection."
     return 0
 }
@@ -4151,6 +4293,7 @@ cmd_transcribe() {
 
     local src_lang="${SRC_LANG:-}"
     local output_srt="${CACHE_DIR}/transcribe_$$.srt"
+    _dry_run "${OUTPUT_DIR}/$(basename "$FILE_PATH" | sed 's/\.[^.]*$//').${src_lang:-<detected language>}.srt" && return 0
 
     if ! transcribe_video "$FILE_PATH" "$output_srt" "$src_lang" "$TRANSCRIBE_PROVIDER"; then
         die "Transcription failed"
@@ -4256,6 +4399,7 @@ cmd_clean() {
     output="${OUTPUT_DIR}/${base_name}.clean.${ext}"
 
     header "Cleaning: $(basename "$FILE_PATH")"
+    _dry_run "$output" && return 0
 
     local html_count hi_count
     html_count=$(grep -cE '<[^>]+>' "$FILE_PATH" || true)
@@ -4318,13 +4462,15 @@ cmd_sync() {
     output="${OUTPUT_DIR}/${base_name}.synced.${ext}"
 
     header "Sync: $(basename "$FILE_PATH") (${SYNC_SHIFT}ms)"
+    _dry_run "$output" && return 0
 
-    cp "$FILE_PATH" "$output"
-    _shift_srt_inplace "$output" "$SYNC_SHIFT" || {
-        rm -f "$output"
+    PARTIAL_FILE="$output.tmp.$$"
+    cp "$FILE_PATH" "$PARTIAL_FILE"
+    _shift_srt_inplace "$PARTIAL_FILE" "$SYNC_SHIFT" || {
         die "No SRT or VTT timestamps found in: $FILE_PATH (for ASS, convert it to srt first)"
     }
 
+    mv -f "$PARTIAL_FILE" "$output"
     echo "Shift applied: ${SYNC_SHIFT}ms" >&2
 
     log "Synced file: $output"
@@ -4349,6 +4495,7 @@ cmd_convert() {
     local output="${OUTPUT_DIR}/${base_name}.${CONVERT_FORMAT}"
 
     header "Convert: ${src_ext} -> ${CONVERT_FORMAT}"
+    _dry_run "$output" && return 0
 
     # Written aside, then moved: the output can be the input itself
     local tmp_output="${output}.tmp.$$"
@@ -4484,6 +4631,7 @@ cmd_merge() {
     header "Bilingual merge"
     info "Primary: $(basename "$FILE_PATH")"
     info "Secondary: $(basename "$MERGE_FILE")"
+    _dry_run "$output" && return 0
 
     # Parse SRT into temp files, then merge
     local tmp_pri="$CACHE_DIR/_merge_pri_$$.txt"
@@ -4817,6 +4965,10 @@ cmd_mix() {
         local bname
         bname=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
         local translated_srt="${OUTPUT_DIR}/${bname}.${LANG_TARGET}.srt"
+        if _dry_run "$translated_srt"; then
+            _dry_run "${OUTPUT_DIR}/${bname%".$src_lang"}.mix.srt"
+            return 0
+        fi
         translate_subtitle "$FILE_PATH" "$translated_srt" "$src_lang" "$LANG_TARGET" "$AI_PROVIDER"
         [[ ! -s "$translated_srt" ]] && die "Translation failed"
         secondary="$translated_srt"
@@ -4856,7 +5008,12 @@ cmd_mix() {
     fi
     local output="${OUTPUT_DIR}/${stripped}.mix.srt"
 
+    if [[ "$output" -ef "$primary" || "$output" -ef "$secondary" ]]; then
+        die "The mix would replace $output, one of its two sources: rename it, or use -o <dir>"
+    fi
+
     header "Mix subtitles (language learning)"
+    _dry_run "$output" && return 0
 
     # Default order: --mix-with → primary on top; -l → translated on top. --swap reverses.
     # Note: in _mix_subtitles, swap=false → primary text on top; primary's timestamps
@@ -5031,6 +5188,7 @@ cmd_fix() {
     output="${OUTPUT_DIR}/${base_name}.fixed.${ext}"
 
     header "Repair: $(basename "$FILE_PATH")"
+    _dry_run "$output" && return 0
 
     # Detect encoding
     local encoding
@@ -5048,6 +5206,7 @@ cmd_fix() {
     fi
 
     # Normalize line endings, parse and fix
+    PARTIAL_FILE="$output.tmp.$$"
     if ! tr -d '\r' < "$utf8" | \
     awk '
     function ts2ms(ts,    a, b) {
@@ -5134,11 +5293,12 @@ cmd_fix() {
         printf "  %d subtitles, renumbered in UTF-8\n", count > "/dev/stderr"
         exit !count
     }
-    ' > "$output"; then
-        rm -f "$utf8" "$output"
+    ' > "$PARTIAL_FILE"; then
+        rm -f "$utf8"
         die "No SRT subtitles found in: $FILE_PATH"
     fi
     rm -f "$utf8"
+    mv -f "$PARTIAL_FILE" "$output"
 
     log "Repaired file: $output"
 }
@@ -5201,6 +5361,8 @@ cmd_extract() {
         tracks=("$EXTRACT_TRACK")
     elif [[ "$count" -eq 1 ]]; then
         tracks=(0)
+    elif $DRY_RUN; then
+        return 0
     else
         printf "\n" >&2
         read -rp "$(printf "${BOLD}Track to extract (0-$((count-1)), or 'all'):${NC} ")" track_input
@@ -5242,19 +5404,21 @@ cmd_extract() {
         else
             output="${OUTPUT_DIR}/${base_name}.${lang}.${ext}"
         fi
+        _dry_run "$output" && { ((extracted++)) || true; continue; }
 
-        ffmpeg -v quiet -i "$FILE_PATH" -map "0:s:${track}" -c:s "$([[ "$ext" == "srt" ]] && echo "srt" || echo "copy")" "$output" -y 2>/dev/null
-
-        if [[ -s "$output" ]]; then
+        PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
+        if ffmpeg -v quiet -i "$FILE_PATH" -map "0:s:${track}" -c:s "$([[ "$ext" == "srt" ]] && echo "srt" || echo "copy")" "$PARTIAL_FILE" -y 2>/dev/null &&
+            [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
             log "Extracted track $track: $output"
             ((extracted++)) || true
         else
+            rm -f "$PARTIAL_FILE"
             warn "Track $track: extraction failed"
         fi
     done
 
-    if [[ "$extracted" -eq 0 ]]; then
-        err "No tracks extracted"
+    if [[ "$extracted" -lt "${#tracks[@]}" ]]; then
+        err "$((${#tracks[@]} - extracted)) of ${#tracks[@]} track(s) not extracted"
         return 1
     fi
 }
@@ -5281,15 +5445,13 @@ cmd_embed() {
 
     local sub_lang="${LANG_TARGET:-und}"
 
-    # MP4/M4V need mov_text codec, MKV/others use srt
-    local sub_codec="srt"
-    case "$ext" in
-        mp4|m4v|mov) sub_codec="mov_text" ;;
-    esac
+    local sub_codec
+    sub_codec=$(_sub_codec "$ext")
 
     header "Embed subtitles"
     info "Video: $(basename "$FILE_PATH")"
     info "Subtitle: $(basename "$EMBED_SUB") ($sub_lang)"
+    _dry_run "$output" && return 0
 
     # Get existing subtitle stream info
     local streams_json
@@ -5323,9 +5485,10 @@ cmd_embed() {
 
     # Set metadata for the new subtitle stream
     ffmpeg_cmd+=(-metadata:s:s:"$sub_count" language="$sub_lang_iso" -metadata:s:s:"$sub_count" title="$sub_title")
-    ffmpeg_cmd+=("$output" -y)
+    PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
+    ffmpeg_cmd+=("$PARTIAL_FILE" -y)
 
-    if "${ffmpeg_cmd[@]}" 2>/dev/null && [[ -s "$output" ]]; then
+    if "${ffmpeg_cmd[@]}" 2>/dev/null && [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
         log "Video with subtitles: $output"
     else
         err "Embedding failed"
@@ -5359,7 +5522,7 @@ cmd_strip() {
 
     header "Strip subtitles"
     info "Video: $(basename "$FILE_PATH")"
-    info "Removing $sub_count subtitle track(s):"
+    info "$($DRY_RUN && echo "Would remove" || echo "Removing") $sub_count subtitle track(s):"
 
     local sidx
     for ((sidx=0; sidx<sub_count; sidx++)); do
@@ -5372,6 +5535,8 @@ cmd_strip() {
         printf "  ${BOLD}%2d${NC}) [${CYAN}%s${NC}] %s (%s)\n" "$sidx" "$s_lang" "$display" "$s_codec" >&2
     done
 
+    $DRY_RUN && return 0
+
     local ext="${FILE_PATH##*.}"
 
     if $KEEP_FILES; then
@@ -5379,7 +5544,9 @@ cmd_strip() {
         local base_name
         base_name=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
         local output="${OUTPUT_DIR}/${base_name}.clean.${ext}"
-        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$output" -y 2>/dev/null && [[ -s "$output" ]]; then
+        PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
+        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
+            [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
             log "Cleaned video: $output (original kept)"
         else
             err "Strip failed"
@@ -5387,12 +5554,11 @@ cmd_strip() {
         fi
     else
         # Default: replace original file in-place
-        local tmp_output="${FILE_PATH%.${ext}}.strip_tmp.${ext}"
-        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$tmp_output" -y 2>/dev/null && [[ -s "$tmp_output" ]]; then
-            mv "$tmp_output" "$FILE_PATH"
+        PARTIAL_FILE="${FILE_PATH%.${ext}}.tmp.$$.${ext}"
+        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
+            [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$FILE_PATH"; then
             log "Stripped subtitles: $(basename "$FILE_PATH")"
         else
-            rm -f "$tmp_output"
             err "Strip failed"
             return 1
         fi
@@ -5430,6 +5596,7 @@ cmd_autosync() {
     header "Auto-sync (ffsubsync)"
     info "Subtitle: $(basename "$FILE_PATH")"
     info "Reference: $(basename "$AUTOSYNC_REF")"
+    _dry_run "$output" && return 0
 
     local ffsubsync_args=()
     local sync_ref="$AUTOSYNC_REF"
@@ -5466,9 +5633,10 @@ cmd_autosync() {
 
     ffsubsync_args+=("$sync_ref")
     ffsubsync_args+=(-i "$FILE_PATH")
-    ffsubsync_args+=(-o "$output")
+    PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
+    ffsubsync_args+=(-o "$PARTIAL_FILE")
 
-    if "${ffsubsync_cmd[@]}" "${ffsubsync_args[@]}" >&2; then
+    if "${ffsubsync_cmd[@]}" "${ffsubsync_args[@]}" >&2 && [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
         log "Auto sync: $output"
     else
         err "ffsubsync failed"
@@ -5945,7 +6113,7 @@ Keep the subtitle files auto creates (removed once embedded by default)
 Automatically select most downloaded result
 .TP
 \fB\-\-dry\-run\fR
-Display results without downloading
+Show what would be done or written, without writing anything
 .TP
 \fB\-\-json\fR
 JSON output
@@ -6137,7 +6305,7 @@ parse_args() {
 }
 
 # ── Cleanup trap ──────────────────────────────────────────────────────────────
-PARTIAL_VIDEO=""  # the video being written, next to the real one
+PARTIAL_FILE=""  # the file being written, next to the real one
 cleanup() {
     # Kill child processes (background translation chunks, AI CLIs, etc.)
     pkill -P $$ 2>/dev/null || true
@@ -6149,8 +6317,8 @@ cleanup() {
     # (this run's only: another subtool may be translating right now)
     rm -f "$CACHE_DIR"/*_$$.txt "$CACHE_DIR"/*_$$_*.txt 2>/dev/null || true
     rm -f "$CACHE_DIR"/*_$$*.claude_err "$CACHE_DIR"/*_$$*.codex_err 2>/dev/null || true
-    [[ -n "$PARTIAL_VIDEO" ]] && rm -f "$PARTIAL_VIDEO"
-    rm -rf "$CACHE_DIR/auto_$$"
+    [[ -n "$PARTIAL_FILE" ]] && rm -f "$PARTIAL_FILE"
+    rm -rf "$CACHE_DIR/auto_$$" "$CACHE_DIR/auto_$$.synced.srt"
     return 0
 }
 
@@ -6165,7 +6333,8 @@ main() {
 
     [[ -z "$COMMAND" ]] && { usage; exit 0; }
 
-    mkdir -p "$OUTPUT_DIR" "$CACHE_DIR"
+    mkdir -p "$CACHE_DIR"
+    $DRY_RUN || mkdir -p "$OUTPUT_DIR"
     trap 'cleanup; exit 130' INT
     trap 'cleanup; exit 143' TERM
     trap cleanup EXIT

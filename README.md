@@ -210,7 +210,7 @@ subtool manpage | man -l -
 | Flag | Description |
 |---|---|
 | `--auto` | Auto-select most downloaded result (no interactive prompt) |
-| `--dry-run` | Show results without downloading |
+| `--dry-run` | Show what a command would do or write, without writing anything (every command) |
 | `--embed` | Force embed subtitles into video (default in `auto` if ffmpeg available) |
 | `--no-embed` | Disable auto-embed in `auto` mode |
 | `--strip-existing` | Remove all existing subtitle tracks before embedding (implies `--force-embed`) |
@@ -251,7 +251,7 @@ subtool search -q "Inception" -l fr --json
 subtool get -q "Inception" -l fr --verbose
 ```
 
-`get`, `search`, `batch`, `scan` and `auto` exit with 1 when nothing was found, when a source could not be reached (said as such, never as "no subtitles"), or when one of the files failed. `search --json` prints `[]` and exits 0 when there is no match.
+`get`, `search`, `batch`, `scan` and `auto` exit with 1 when nothing was found, when a source could not be reached (said as such, never as "no subtitles"), or when one of the files failed. `batch` looks for every episode up to `--max-ep`: one missing before the last one found is a failure, those missing after it are taken for the end of the season. `auto` also exits with 1 when a mix that was asked for could not be made or embedded. `search --json` prints `[]` and exits 0 when there is no match.
 
 ## Configuration
 
@@ -312,7 +312,10 @@ it works and add the constant correction ffsubsync couldn't detect.
 
 Running `auto` again is safe: it replaces the track it embedded before instead of
 adding another, applies a shift once (a new value replaces the old one, `0` undoes
-it), and never changes a subtitle file that was already there.
+it), and never changes a subtitle file that was already there: when it has to write
+one of the same name, the new one gets a number (`movie.mix-2.srt`). A negative shift
+that would start a cue before 0 keeps a copy of the original subtitle in
+`~/.config/subtool/unshifted/`, so that it can be undone.
 
 ## Smart Query Parsing
 
