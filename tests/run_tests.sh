@@ -410,7 +410,7 @@ test_parse "Die Discounter S01"                           "Season"   "Die Discou
 test_parse "Die Discounter S01E03-E08"                    "Range"    "Die Discounter"     "1"     "3" "8"
 test_parse "Die Discounter S2E10"                         "Episode"  "Die Discounter"     "2"     "10"
 test_parse "Inception 2010"                               "Movie"    "Inception"
-test_parse "Die Discounter 1x05"                          "Episode"  "Die Discounter"     "1"     "05"
+test_parse "Die Discounter 1x05"                          "Episode"  "Die Discounter"     "1"     "5"
 test_parse "Die Discounter saison 2"                      "Season"   "Die Discounter"     "2"
 test_parse "Die Discounter season 1 ep 5"                 "Episode"  "Die Discounter"     "1"     "5"
 test_parse "Breaking Bad S05E14-E16"                      "Range"    "Breaking Bad"       "5"     "14" "16"
@@ -3863,6 +3863,237 @@ if command -v ffmpeg &>/dev/null; then
 else
     printf "  ${YELLOW}SKIP${NC}  force-transcribe: ffmpeg not available\n"
 fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+section "Failures, outages and the user's own files (stand-in services)"
+
+# Every outside program is replaced: curl answers from FAKE_RULES
+# ("<url part>|<http status, or 000 for no network>|<body file>"), trans and
+# claude prefix what they are given, ffsubsync always fails.
+RG="$TMP_DIR/regress"; RG_BIN="$RG/bin"; RG_W="$RG/w"
+mkdir -p "$RG_BIN" "$RG_W"
+cat > "$RG_BIN/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+out="" prev="" show=false
+for a in "$@"; do
+    [[ "$prev" == "-o" ]] && out="$a"
+    case "$a" in -sS*|-S) show=true ;; esac
+    prev="$a"
+done
+while IFS='|' read -r part status body; do
+    [[ "$*" == *"$part"* ]] || continue
+    if [[ "$status" == "000" ]]; then
+        $show && echo "curl: (6) Could not resolve host" >&2
+        exit 6
+    fi
+    if [[ "$status" -ge 400 ]]; then
+        $show && echo "curl: (22) The requested URL returned error: $status" >&2
+        exit 22
+    fi
+    if [[ -n "$out" ]]; then cat "$body" > "$out"; else cat "$body"; fi
+    exit 0
+done < "$FAKE_RULES"
+exit 6
+FAKE
+cat > "$RG_BIN/trans" <<'FAKE'
+#!/usr/bin/env bash
+[[ -n "${FAKE_TRANS_FAIL:-}" ]] && exit 1
+file="" prev=""
+for a in "$@"; do [[ "$prev" == "-i" ]] && file="$a"; prev="$a"; done
+[[ -n "$file" ]] || exit 0
+if [[ -n "${FAKE_TRANS_BAD_LINE:-}" ]] && grep -q "$FAKE_TRANS_BAD_LINE" "$file"; then exit 1; fi
+sed 's/^/T:/' "$file"
+FAKE
+cat > "$RG_BIN/claude" <<'FAKE'
+#!/usr/bin/env bash
+grep -E '^[0-9]+: ' | grep -v "^${FAKE_SKIP_LINE:-none}:" | sed -E 's/^([0-9]+): /\1: X-/'
+FAKE
+printf '#!/usr/bin/env bash\nexit 1\n' > "$RG_BIN/ffsubsync"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$RG_BIN/sleep"
+chmod +x "$RG_BIN"/*
+printf '[]\n' > "$RG/none.json"
+printf '%s\n' '[{"SubDownloadLink":"https://fake.invalid/one.gz","SubFileName":"one.srt","LanguageName":"X","SubDownloadsCnt":"1","SubRating":"1"}]' > "$RG/one.json"
+gzip -c "$FIXTURES/basic.srt" > "$RG/one.gz"
+printf '<!DOCTYPE html>\n<html><body>Not here --> 1</body></html>\n' > "$RG/page.html"
+
+# rg_run <args...> — sets RG_RC and RG_OUT (stdout) / RG_ERR (stderr)
+rg_run() {
+    RG_RC=0
+    RG_OUT=$(cd "$RG_W" && PATH="$RG_BIN:$PATH" FAKE_LOG="$RG/curl.log" FAKE_RULES="$RG/rules" \
+        XDG_CONFIG_HOME="$RG/config" XDG_CACHE_HOME="$RG/cache" \
+        "$SUBSYNC" "$@" 2>"$RG/err" </dev/null) || RG_RC=$?
+    RG_ERR=$(sed $'s/\x1b\\[[0-9;]*m//g' "$RG/err")
+}
+rg_rules() { : > "$RG/curl.log"; printf '%s\n' "$@" > "$RG/rules"; }
+ok() { local desc="$1"; shift; if "$@"; then assert "$desc" 0; else assert "$desc" 1; fi; }
+has() { grep -qE -- "$2" <<< "$1"; }
+rg_rules "nothing|000|"
+
+# ── Search: an outage is not "no subtitles" ──
+rg_rules "rest.opensubtitles.org|000|"
+rg_run search -q Inception -l en --auto
+ok "outage: search fails" [ "$RG_RC" -eq 1 ]
+ok "outage: search says why" has "$RG_ERR" "Could not resolve host"
+ok "outage: search doesn't claim there are no subtitles" bash -c '! grep -q "No subtitles found" <<< "$1"' _ "$RG_ERR"
+rg_run search -q Inception -l en --json
+ok "outage: --json fails too" [ "$RG_RC" -eq 1 ]
+rg_run batch -q Show -s 1 -l en --max-ep 5 -o out
+ok "outage: batch fails" [ "$RG_RC" -eq 1 ]
+ok "outage: batch doesn't call it the end of the season" has "$RG_ERR" "Failed: 5"
+rg_run get -q "Show S01E01-E02" -l en -o out
+ok "outage: get with a range fails" [ "$RG_RC" -eq 1 ]
+mkdir -p "$RG_W/lib"; : > "$RG_W/lib/Show.S01E01.mkv"
+rg_run scan lib -l en
+ok "outage: scan fails and says so" bash -c '[ "$1" -eq 1 ] && grep -q unreachable <<< "$2"' _ "$RG_RC" "$RG_ERR"
+rg_rules "rest.opensubtitles.org|429|"
+rg_run search -q Inception -l en --auto
+ok "429: search is retried" [ "$(grep -c rest.opensubtitles "$RG/curl.log")" -eq 3 ]
+
+rg_rules "rest.opensubtitles.org|200|$RG/none.json"
+rg_run search -q Inception -l en --json
+ok "no result: --json prints an empty array" [ "$RG_RC:$RG_OUT" = "0:[]" ]
+rg_run search -q Inception -l en --auto
+ok "no result: search exits 1" [ "$RG_RC" -eq 1 ]
+
+# ── Search: what is asked ──
+rg_run search -i tt903747 -s 1 -e 3 -l en --auto
+ok "IMDb id: sent as 7 digits, in alphabetical order" grep -q "/episode-3/imdbid-0903747/season-1/sublanguageid-eng" "$RG/curl.log"
+rg_run get -q "Show 1x08" -l en
+ok "1x08: read as episode 8" has "$RG_ERR" "Episode: 8"
+rg_run batch -q Show -s 08 -l en --max-ep 1 -o out
+ok "-s 08: not an octal number" has "$RG_ERR" "S08E01"
+rg_run batch -q "Show S02" -l en --max-ep 1 -o out
+ok "batch: the season can be in the query" grep -q "query-show/season-2/" "$RG/curl.log"
+rg_run get -q "Inception 1920x1080" -l en
+ok "1920x1080: a movie, not an episode" has "$RG_OUT" "Movie"
+rg_run search -q Inception -l
+ok "option without its value: named" has "$RG_ERR" "Option -l needs a value"
+
+rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.invalid/one.gz|200|$RG/one.gz"
+rm -rf "$RG_W/out"
+rg_run get -q "Show S01E01-E03" -l en,fr -o out
+ok "range in two languages: 3 episodes each" [ "$(find "$RG_W/out" -name '*.srt' | wc -l | tr -d ' ')" -eq 6 ]
+
+# ── Downloads ──
+rg_rules "example.invalid|200|$RG/page.html"
+rg_run get --url "https://example.invalid/sub" -l en -o out
+ok "--url: a web page is not saved as a subtitle" bash -c '[ "$1" -eq 1 ] && ! ls "$2"/out/subtitle_url_* >/dev/null 2>&1' _ "$RG_RC" "$RG_W"
+rg_rules "example.invalid|200|$FIXTURES/basic.srt"
+rg_run get --url "https://example.invalid/sub" -l en -o out
+ok "--url: a subtitle is saved" bash -c '[ "$1" -eq 0 ] && ls "$2"/out/subtitle_url_* >/dev/null 2>&1' _ "$RG_RC" "$RG_W"
+
+# ── Translation keeps every line on its timestamp ──
+printf '1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\n1984\n\n3\n00:00:03,000 --> 00:00:04,000\nBye\n\n4\n00:00:04,000 --> 00:00:05,000\nEnd\n' > "$RG_W/n.srt"
+rg_line() { awk -v ts="$2" 'index($0, ts) == 1 { getline; print; exit }' "$1"; }
+rg_run translate n.srt -l fr --from en -p claude-code
+ok "translate: a line that is only a number is kept" [ "$(rg_line "$RG_W/n.fr.srt" 00:00:02)" = "X-1984" ]
+export FAKE_SKIP_LINE=2
+rg_run translate n.srt -l fr --from en -p claude-code
+unset FAKE_SKIP_LINE
+ok "translate: a skipped line doesn't shift the next ones" [ "$(rg_line "$RG_W/n.fr.srt" 00:00:02)/$(rg_line "$RG_W/n.fr.srt" 00:00:03)/$(rg_line "$RG_W/n.fr.srt" 00:00:04)" = "1984/X-Bye/X-End" ]
+ok "translate: lines left untranslated are counted" has "$RG_ERR" "1 of 4 blocks not translated"
+export FAKE_TRANS_BAD_LINE=Bye
+rg_run translate n.srt -l fr --from en --chunk-size 1
+unset FAKE_TRANS_BAD_LINE
+ok "google: lines left untranslated are counted" has "$RG_ERR" "1 of 3 lines not translated"
+mkdir -p "$RG/cache/subtool"; : > "$RG/cache/subtool/translate_text_1.txt"
+rg_run translate n.srt -l fr --from en -p claude-code
+ok "translate: another run's temp files are left alone" [ -e "$RG/cache/subtool/translate_text_1.txt" ]
+printf '%s\n' '{"choices":[{"message":{"content":"1: a\n2: b\n3: c\n4: d"}}]}' > "$RG/openai.json"
+rg_rules "api.openai.com|200|$RG/openai.json"
+OPENAI_API_KEY=test rg_run translate n.srt -l fr --from en -p openai
+ok "openai: gpt-5 gets the parameters it accepts" bash -c 'grep -q max_completion_tokens "$1" && ! grep -Eq "\"max_tokens\"|temperature" "$1"' _ "$RG/curl.log"
+
+# ── File tools ──
+rg_run text n.srt
+ok "text: a line that is only a number is kept" [ "$(tr '\n' ' ' <<< "$RG_OUT")" = "Hello 1984 Bye End " ]
+rg_run clean n.srt
+ok "clean: a line that is only a number is kept" grep -q "^1984$" "$RG_W/n.clean.srt"
+printf '1\r\n00:00:01,000 --> 00:00:02,000\r\n[door]\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nHi\r\n' > "$RG_W/crlf.srt"
+rg_run clean crlf.srt
+ok "clean: hearing-impaired lines are removed, empty blocks too (CRLF)" bash -c '! grep -q "00:00:01" "$1"' _ "$RG_W/crlf.clean.srt"
+printf 'WEBVTT\n\n00:01.000 --> 00:02.000 align:start\nShort\n\n01:00:03.000 --> 01:00:04.000\nLong\n' > "$RG_W/v.vtt"
+rg_run convert v.vtt --to srt
+ok "convert: VTT times without hours" grep -q "^00:00:01,000 --> 00:00:02,000$" "$RG_W/v.srt"
+rg_run convert v.vtt --to docx
+ok "convert: unknown format refused" bash -c '[ "$1" -eq 1 ] && [ ! -e "$2/v.docx" ]' _ "$RG_RC" "$RG_W"
+echo "nothing here" > "$RG_W/plain.srt"
+rg_run convert plain.srt --to vtt
+ok "convert: a file without subtitles fails" bash -c '[ "$1" -eq 1 ] && [ ! -e "$2/plain.vtt" ]' _ "$RG_RC" "$RG_W"
+rg_run sync v.vtt --shift 500
+ok "sync: shifts VTT, keeps cue settings" grep -q "00:00:01.500 --> 00:00:02.500 align:start" "$RG_W/v.synced.vtt"
+rg_run sync "$FIXTURES/sample.ass" --shift 500 -o out
+ok "sync: a format it can't shift is refused" [ "$RG_RC" -eq 1 ]
+rg_run sync n.srt --shift 1s
+ok "sync: --shift 1s is refused" [ "$RG_RC" -eq 1 ]
+printf '1\n00:00:01,000 --> 00:00:03,000\nTop\n\n2\n00:00:01,000 --> 00:00:03,000\nBottom\n' > "$RG_W/same.srt"
+rg_run fix same.srt
+ok "fix: two cues starting together keep a valid end" bash -c '[ "$(grep -c "00:00:01,000 --> 00:00:03,000" "$1")" -eq 2 ]' _ "$RG_W/same.fixed.srt"
+printf '1\n00:00:01,000 --> 00:00:03,000\n\x93\xc9t\xe9\x94 \x85 c\x9cur\n' > "$RG_W/cp1252.srt"
+rg_run fix cp1252.srt
+ok "fix: Windows-1252 text is converted" grep -q "“Été” … cœur" "$RG_W/cp1252.fixed.srt"
+cp "$RG_W/n.srt" "$RG_W/-dash.srt"; cp "$RG_W/n.srt" "$RG_W/a=b.srt"
+rg_run info -dash.srt
+ok "names: a leading dash" has "$RG_OUT" "Subtitles.* 5$"
+rg_run convert a=b.srt --to vtt
+ok "names: an equals sign" grep -q "^Hello$" "$RG_W/a=b.vtt"
+
+# ── auto: the user's own files ──
+if command -v ffmpeg &>/dev/null; then
+    rg_rules "rest.opensubtitles.org|200|$RG/none.json"
+    ffmpeg -v quiet -f lavfi -i color=black:s=64x64:d=6 -c:v libx264 -preset ultrafast "$RG/plain.mkv" -y </dev/null
+    subs() { ffprobe -v error -select_streams s -show_entries stream_tags=language -of csv=p=0 "$1" | tr '\n' ' '; }
+
+    cp "$RG/plain.mkv" "$RG_W/a.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/a.en.srt"
+    export FAKE_TRANS_FAIL=1
+    rg_run auto a.mkv -l fr --no-embed --no-transcribe
+    unset FAKE_TRANS_FAIL
+    ok "auto: a failed translation keeps the user's subtitle" [ -f "$RG_W/a.en.srt" ]
+    ok "auto: a failed video makes the run fail" [ "$RG_RC" -eq 1 ]
+    rg_run auto a.mkv -l fr --no-transcribe
+    ok "auto: embedding keeps the user's subtitle, removes its own" bash -c '[ "$1" -eq 0 ] && [ -f "$2/a.en.srt" ] && [ ! -f "$2/a.fr.srt" ]' _ "$RG_RC" "$RG_W"
+
+    # Stock macOS Bash 3.2 fails on an empty array (no matching audio track)
+    if [[ -x /bin/bash ]]; then
+        RG_SAVED="$SUBSYNC"; printf '#!/bin/bash\nexec /bin/bash "%s" "$@"\n' "$RG_SAVED" > "$RG/stock"; chmod +x "$RG/stock"
+        cp "$FIXTURES/basic.srt" "$RG_W/a.en.srt"
+        SUBSYNC="$RG/stock"; rg_run auto a.mkv -l fr --no-transcribe --no-embed; SUBSYNC="$RG_SAVED"
+        ok "auto: sync works with /bin/bash" bash -c '! grep -q "unbound variable" <<< "$1"' _ "$RG_ERR"
+        rm -f "$RG_W/a.fr.srt"
+    fi
+
+    rg_run extract a.mkv --track 9
+    ok "extract: a track that doesn't exist is named" has "$RG_ERR" "No subtitle track 9"
+
+    mkdir -p "$RG_W/lib2/S1" "$RG_W/lib2/S2"
+    for d in S1 S2; do cp "$RG/plain.mkv" "$RG_W/lib2/$d/E01.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/lib2/$d/E01.en.srt"; done
+    rg_run auto lib2 -l fr --no-transcribe --no-embed
+    ok "auto: the same file name in two folders is done twice" [ -f "$RG_W/lib2/S1/E01.fr.srt" -a -f "$RG_W/lib2/S2/E01.fr.srt" ]
+    rg_run auto lib2 -l es --no-transcribe --no-embed --resume
+    ok "auto --resume: another language is another job" [ -f "$RG_W/lib2/S2/E01.es.srt" ]
+
+    cp "$RG/plain.mkv" "$RG_W/two.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/two.en.srt"
+    rg_run auto two.mkv -l fr,es --no-transcribe --strip-existing
+    ok "auto --strip-existing: the second language keeps the first" [ "$(subs "$RG_W/two.mkv")" = "fre spa " ]
+
+    mkdir -p "$RG_W/ro"; cp "$RG/plain.mkv" "$RG_W/ro/r.mp3.mkv"; echo broken > "$RG_W/ro/r.mp3.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/ro/r.mp3.en.srt"
+    rg_run auto ro/r.mp3.mkv -l fr --no-transcribe
+    ok "auto: a video that can't be written makes the run fail" [ "$RG_RC" -eq 1 ]
+    ok "auto: and its translated subtitle is kept" [ -f "$RG_W/ro/r.mp3.fr.srt" ]
+else
+    printf "  ${YELLOW}SKIP${NC}  auto with the user's own files: ffmpeg not available\n"
+fi
+
+# ── Config: it holds API keys, and is sourced ──
+rg_run config set OPENAI_API_KEY 'k"$(touch pwned)`id`\$x'
+ok "config set: a key isn't echoed" bash -c '! grep -q pwned <<< "$1"' _ "$RG_ERR$RG_OUT"
+rg_run config get OPENAI_API_KEY
+ok "config: special characters survive, and never run" [ "$RG_OUT:$(ls "$RG_W" | grep -c pwned || true)" = 'k"$(touch pwned)`id`\$x:0' ]
+rg_run config get DEFAULT_AI_PROVIDER
+ok "config get: without the trailing comment" [ "$RG_OUT" = "google" ]
+ok "config: readable by its owner only" [ "$(ls -l "$RG/config/subtool/config" | cut -c1-10)" = "-rw-------" ]
+rg_run config set OPENAI_API_KEY ""
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS

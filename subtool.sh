@@ -93,18 +93,24 @@ progress() {
 }
 
 # Multi-language dispatch: if LANG_TARGET has commas, loop over each language
-# Usage: _multi_lang_dispatch <function_name> && return
+# Usage: _multi_lang_dispatch <function_name> && return "$MULTI_LANG_RC"
+MULTI_LANG_RC=0
 _multi_lang_dispatch() {
     local func="$1"
     [[ "$LANG_TARGET" != *,* ]] && return 1
     local saved_lang="$LANG_TARGET"
+    # `get` rewrites these from the query it parsed: every language starts from
+    # what the user typed.
+    local saved_query="$SEARCH_QUERY" saved_imdb="$IMDB_ID" saved_season="$SEASON" saved_episode="$EPISODE"
+    MULTI_LANG_RC=0
     IFS=',' read -ra _ml_langs <<< "$saved_lang"
     for _ml_lang in "${_ml_langs[@]}"; do
         _ml_lang=$(echo "$_ml_lang" | tr -d ' ')
         [[ -z "$_ml_lang" ]] && continue
         printf "\n${BOLD}${BLUE}── Language: %s ──${NC}\n" "$_ml_lang" >&2
         LANG_TARGET="$_ml_lang"
-        "$func" || warn "Failed for language: $_ml_lang"
+        SEARCH_QUERY="$saved_query"; IMDB_ID="$saved_imdb"; SEASON="$saved_season"; EPISODE="$saved_episode"
+        "$func" || { warn "Failed for language: $_ml_lang"; MULTI_LANG_RC=1; }
     done
     LANG_TARGET="$saved_lang"
     return 0
@@ -114,25 +120,25 @@ _multi_lang_dispatch() {
 urlencode() { jq -sRr @uri <<< "$1" | sed 's/%0A$//'; }
 
 # Retry wrapper for API calls (handles 429 / transient errors)
-# Usage: api_retry curl -sf "https://..."
+# Usage: api_retry curl -sSf "https://..." (-S: without it curl keeps the status to itself)
 api_retry() {
-    local max_retries=3 retry_delay=2 attempt=0
+    local max_retries=3 retry_delay=2 attempt=1
     local output rc
-    while [[ $attempt -lt $max_retries ]]; do
-        output=$("$@" 2>&1) && { echo "$output"; return 0; }
-        rc=$?
-        if echo "$output" | grep -q "429\|rate.limit\|Too Many"; then
-            ((attempt++)) || true
-            debug "Rate limited, retry $attempt/$max_retries in ${retry_delay}s..."
+    while :; do
+        rc=0
+        output=$("$@" 2>&1) || rc=$?
+        [[ $rc -eq 0 ]] && { echo "$output"; return 0; }
+        if [[ $attempt -lt $max_retries ]] && grep -qiE 'returned error: (429|5[0-9][0-9])|rate.limit|too many requests' <<< "$output"; then
+            debug "Rate limited or unavailable, retry $attempt/$((max_retries - 1)) in ${retry_delay}s..."
             sleep "$retry_delay"
             retry_delay=$((retry_delay * 2))
+            ((attempt++)) || true
         else
-            echo "$output"
+            # stdout is the answer the caller parses: the reason goes to stderr
+            printf '%s\n' "${output:0:600}" >&2
             return $rc
         fi
     done
-    echo "$output"
-    return 1
 }
 
 # Detect language from subtitle text via translate-shell (Google API), with offline fallback
@@ -275,6 +281,7 @@ TRANSLATE_MAX_PARALLEL=""
 # Extra constant shift in ms applied after ffsubsync in auto mode (e.g., -2000)
 AUTO_SYNC_SHIFT=""
 CONF
+        chmod 600 "$CONFIG_FILE"  # it holds API keys
         info "Config created: $CONFIG_FILE"
     fi
 }
@@ -312,6 +319,21 @@ load_config() {
     [[ -z "$LANG_TARGET" && -n "${DEFAULT_LANG:-}" ]] && LANG_TARGET="$DEFAULT_LANG" || true
 }
 
+# A server that has no subtitle often answers with a web page and "200 OK".
+# Accepts SRT/VTT arrows, ASS dialogue lines and MicroDVD frames, in any encoding.
+_is_subtitle_file() {
+    [[ -s "$1" ]] && LC_ALL=C tr -d '\000' < "$1" 2>/dev/null |
+        LC_ALL=C awk '/^[[:space:]]*<(!DOCTYPE|!doctype|html|HTML)/ { exit } /[0-9] *--> *[0-9]|^Dialogue:|^\{[0-9]+\}\{[0-9]+\}/ { ok = 1; exit } END { exit !ok }'
+}
+
+# Move a finished download into place, or drop it if it isn't a subtitle.
+_keep_subtitle() {
+    if _is_subtitle_file "$1"; then mv -f "$1" "$2"; return; fi
+    rm -f "$1"
+    err "The server didn't send a subtitle file"
+    return 1
+}
+
 # ── OpenSubtitles.org (free, no API key) ──────────────────────────────────────
 search_opensubtitles_org() {
     local query="$1" lang="$2" imdb_id="${3:-}" season="${4:-}" episode="${5:-}"
@@ -337,16 +359,24 @@ search_opensubtitles_org() {
     # Build URL with path segments in alphabetical order (API requires this)
     local url="https://rest.opensubtitles.org/search/"
     [[ -n "$episode" ]] && url+="episode-${episode}/"
-    url+="query-${encoded_query}/"
+    if [[ -n "$imdb_id" ]]; then
+        # Digits only, at least 7 of them: the API redirects any other form
+        local imdb_digits="${imdb_id#tt}"
+        while [[ ${#imdb_digits} -lt 7 ]]; do imdb_digits="0${imdb_digits}"; done
+        url+="imdbid-${imdb_digits}/"
+    else
+        url+="query-${encoded_query}/"
+    fi
     [[ -n "$season" ]] && url+="season-${season}/"
     url+="sublanguageid-${lang3}"
 
     local resp
-    resp=$(api_retry curl -sf "$url" -H "User-Agent: subtool v${VERSION}") || return 1
+    resp=$(api_retry curl -sSf "$url" --connect-timeout 15 --max-time 60 -H "User-Agent: subtool v${VERSION}") || return 2
 
     local count
-    count=$(echo "$resp" | jq 'length' 2>/dev/null) || true
-    [[ "$count" == "0" || -z "$count" ]] && return 1
+    count=$(echo "$resp" | jq 'if type == "array" then length else empty end' 2>/dev/null) || true
+    [[ -z "$count" ]] && { err "opensubtitles-org: unexpected answer"; return 2; }
+    [[ "$count" == "0" ]] && return 1
 
     local filtered="$resp"
 
@@ -364,9 +394,9 @@ download_opensubtitles_org() {
     local download_link="$1" output="$2"
     local tmp_gz="$CACHE_DIR/osorg_$$.gz"
     curl -sf -o "$tmp_gz" "$download_link" \
-        -H "User-Agent: subtool v${VERSION}" 2>/dev/null || return 1
-    gunzip -f "$tmp_gz" 2>/dev/null || return 1
-    mv "${tmp_gz%.gz}" "$output" 2>/dev/null || return 1
+        -H "User-Agent: subtool v${VERSION}" 2>/dev/null || { rm -f "$tmp_gz"; return 1; }
+    gunzip -f "$tmp_gz" 2>/dev/null || { rm -f "$tmp_gz"; return 1; }
+    _keep_subtitle "${tmp_gz%.gz}" "$output"
 }
 
 # ── Download from OpenSubtitles.org page URL ──────────────────────────────────
@@ -395,21 +425,21 @@ download_from_url() {
         if [[ "$ftype" == *gzip* ]]; then
             mv "$tmp_file" "${tmp_file}.gz"
             gunzip -f "${tmp_file}.gz" 2>/dev/null || { rm -f "${tmp_file}.gz"; return 1; }
-            mv "$tmp_file" "$output"
+            _keep_subtitle "$tmp_file" "$output"; return
         elif [[ "$ftype" == *Zip* ]]; then
             local tmp_dir="$CACHE_DIR/url_extract_$$"
             mkdir -p "$tmp_dir"
             unzip -qo "$tmp_file" -d "$tmp_dir" 2>/dev/null
             local srt_found
             srt_found=$(find "$tmp_dir" -iname "*.srt" | head -1)
+            local kept=1
             if [[ -n "$srt_found" ]]; then
-                mv "$srt_found" "$output"
+                _keep_subtitle "$srt_found" "$output" && kept=0
             fi
             rm -rf "$tmp_dir" "$tmp_file"
-        else
-            mv "$tmp_file" "$output"
+            return $kept
         fi
-        [[ -s "$output" ]] && return 0 || return 1
+        _keep_subtitle "$tmp_file" "$output"; return
     else
         err "Unrecognized URL: $url"
         return 1
@@ -424,22 +454,22 @@ download_from_url() {
         local ftype
         ftype=$(file -b "$tmp_gz" 2>/dev/null)
         if [[ "$ftype" == *gzip* ]]; then
-            gunzip -f "$tmp_gz" 2>/dev/null || return 1
-            mv "${tmp_gz%.gz}" "$output" 2>/dev/null || return 1
+            gunzip -f "$tmp_gz" 2>/dev/null || { rm -f "$tmp_gz"; return 1; }
+            _keep_subtitle "${tmp_gz%.gz}" "$output"; return
         elif [[ "$ftype" == *Zip* ]]; then
             local tmp_dir="$CACHE_DIR/url_extract_$$"
             mkdir -p "$tmp_dir"
             unzip -qo "$tmp_gz" -d "$tmp_dir" 2>/dev/null
             local srt_found
             srt_found=$(find "$tmp_dir" -iname "*.srt" | head -1)
+            local kept=1
             if [[ -n "$srt_found" ]]; then
-                mv "$srt_found" "$output"
+                _keep_subtitle "$srt_found" "$output" && kept=0
             fi
             rm -rf "$tmp_dir" "$tmp_gz"
-            [[ -s "$output" ]] || return 1
-        else
-            mv "$tmp_gz" "$output" 2>/dev/null || return 1
+            return $kept
         fi
+        _keep_subtitle "$tmp_gz" "$output"
     fi
 }
 
@@ -467,11 +497,12 @@ search_podnapisi() {
     encoded_query=$(urlencode "$query")
 
     local resp
-    resp=$(api_retry curl -sf "https://www.podnapisi.net/subtitles/search/old?keywords=$encoded_query&language=$lang_code&output_type=json") || return 1
+    resp=$(api_retry curl -sSf "https://www.podnapisi.net/subtitles/search/old?keywords=$encoded_query&language=$lang_code&output_type=json" --connect-timeout 15 --max-time 60) || return 2
 
     local count
-    count=$(echo "$resp" | jq '.subtitles | length' 2>/dev/null)
-    [[ "$count" == "0" || -z "$count" ]] && return 1
+    count=$(echo "$resp" | jq '.subtitles | length' 2>/dev/null) || true
+    [[ -z "$count" ]] && { err "podnapisi: unexpected answer"; return 2; }
+    [[ "$count" == "0" ]] && return 1
 
     echo "$resp" | jq -c '.subtitles[]? | {
         id: .id,
@@ -485,20 +516,20 @@ search_podnapisi() {
 
 download_podnapisi() {
     local sub_id="$1" output="$2"
-    local tmp_zip="$CACHE_DIR/podnapisi_${sub_id}.zip"
-    curl -sf -o "$tmp_zip" "https://www.podnapisi.net/subtitles/${sub_id}/download" 2>/dev/null || return 1
+    local tmp_zip="$CACHE_DIR/podnapisi_$$.zip"
+    curl -sf -o "$tmp_zip" "https://www.podnapisi.net/subtitles/${sub_id}/download" 2>/dev/null || { rm -f "$tmp_zip"; return 1; }
 
     local tmp_dir="$CACHE_DIR/podnapisi_extract_$$"
     mkdir -p "$tmp_dir"
     unzip -qo "$tmp_zip" -d "$tmp_dir" 2>/dev/null || { rm -rf "$tmp_dir" "$tmp_zip"; return 1; }
     local srt_file
     srt_file=$(find "$tmp_dir" -name "*.srt" -o -name "*.ass" -o -name "*.sub" | head -1)
+    local kept=1
     if [[ -n "$srt_file" ]]; then
-        mv "$srt_file" "$output" && rm -rf "$tmp_dir" "$tmp_zip"
-    else
-        rm -rf "$tmp_dir" "$tmp_zip"
-        return 1
+        _keep_subtitle "$srt_file" "$output" && kept=0
     fi
+    rm -rf "$tmp_dir" "$tmp_zip"
+    return $kept
 }
 
 # ── Fuzzy search normalization ────────────────────────────────────────────────
@@ -521,10 +552,12 @@ _fuzzy_normalize() {
 }
 
 # ── Multi-source search ───────────────────────────────────────────────────────
+# Returns 0 with results, 1 when there are none, 2 when there are none and a
+# source couldn't be asked: that is an outage, not "no subtitles".
 search_all_sources() {
     local query="$1" lang="$2" imdb_id="${3:-}" season="${4:-}" episode="${5:-}"
     local results=""
-    local found=false
+    local found=false failed=false
 
     # Normalize query for fuzzy matching
     query=$(_fuzzy_normalize "$query")
@@ -534,25 +567,29 @@ search_all_sources() {
     for source in "${source_list[@]}"; do
         source=$(echo "$source" | tr -d ' ')
         printf "${CYAN}[i]${NC} Searching on ${BOLD}%s${NC}...\n" "$source" >&2
-        local result=""
+        local result="" rc=0
         case "$source" in
             opensubtitles-org)
-                result=$(search_opensubtitles_org "$query" "$lang" "$imdb_id" "$season" "$episode") ;;
+                result=$(search_opensubtitles_org "$query" "$lang" "$imdb_id" "$season" "$episode") || rc=$? ;;
             podnapisi)
-                result=$(search_podnapisi "$query" "$lang") ;;
+                result=$(search_podnapisi "$query" "$lang") || rc=$? ;;
             *)
                 warn "Unknown source: $source" ;;
         esac
         if [[ -n "$result" ]]; then
             found=true
             results+="$result"$'\n'
+        elif [[ $rc -eq 2 ]]; then
+            failed=true
         fi
     done
 
     if $found; then
         echo "$results"
+        return 0
     fi
-    $found
+    $failed && return 2
+    return 1
 }
 
 # ── Interactive selection ─────────────────────────────────────────────────────
@@ -693,16 +730,30 @@ _srt_extract_for_translation() {
     : > "$structure_file"
     : > "$text_file"
 
-    local in_text=false timestamp="" text_buf="" block_num=0
+    # A bare number is the index of the next block only when a timestamp follows
+    # it; until then it is held back, because it may be what is said ("1984").
+    local in_text=false timestamp="" text_buf="" block_num=0 number=""
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
 
         if [[ "$line" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}\ --\>\ [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} ]]; then
+            if [[ -n "$text_buf" ]]; then
+                ((block_num++)) || true
+                echo "$timestamp" >> "$structure_file"
+                echo "${block_num}: ${text_buf}" >> "$text_file"
+            fi
             timestamp="$line"
             in_text=true
             text_buf=""
-        elif $in_text && [[ -z "$line" || "$line" =~ ^[[:space:]]*$ ]]; then
+            number=""
+            continue
+        fi
+        $in_text || continue
+
+        [[ -n "$number" ]] && text_buf="${text_buf:+$text_buf <br> }$number"
+        number=""
+        if [[ -z "$line" || "$line" =~ ^[[:space:]]*$ ]]; then
             if [[ -n "$text_buf" ]]; then
                 ((block_num++)) || true
                 echo "$timestamp" >> "$structure_file"
@@ -710,16 +761,15 @@ _srt_extract_for_translation() {
             fi
             in_text=false
             text_buf=""
-        elif $in_text && ! [[ "$line" =~ ^[0-9]+[[:space:]]*$ ]]; then
-            if [[ -n "$text_buf" ]]; then
-                text_buf="${text_buf} <br> ${line}"
-            else
-                text_buf="$line"
-            fi
+        elif [[ "$line" =~ ^[0-9]+[[:space:]]*$ ]]; then
+            number="$line"
+        else
+            text_buf="${text_buf:+$text_buf <br> }$line"
         fi
     done < "$input"
 
     # Handle last block (no trailing newline)
+    [[ -n "$number" ]] && text_buf="${text_buf:+$text_buf <br> }$number"
     if $in_text && [[ -n "$text_buf" ]]; then
         ((block_num++)) || true
         echo "$timestamp" >> "$structure_file"
@@ -774,7 +824,7 @@ _srt_rebuild_from_translation() {
         if [[ $idx -lt ${#timestamps[@]} ]]; then
             printf '%d\n%s\n' "$((idx+1))" "${timestamps[$idx]}" >> "$output"
             # Restore <br> markers to actual newlines
-            echo "$text" | sed 's/ <br> /\n/g' >> "$output"
+            echo "$text" | sed -E 's/ *<br *\/?> */\n/g' >> "$output"
             printf '\n' >> "$output"
         fi
         ((idx++)) || true
@@ -790,13 +840,82 @@ _srt_rebuild_from_translation() {
             fi
             printf '%d\n%s\n' "$((idx+1))" "${timestamps[$idx]}" >> "$output"
             if [[ -n "$fallback_text" ]]; then
-                echo "$fallback_text" | sed 's/ <br> /\n/g' >> "$output"
+                echo "$fallback_text" | sed -E 's/ *<br *\/?> */\n/g' >> "$output"
             fi
             printf '\n' >> "$output"
             ((idx++)) || true
         done
     fi
     debug "SRT rebuild: $idx/${#timestamps[@]} blocks" || true
+}
+
+# Match a model's answer to the lines it was given, by their number: a line the
+# model skipped must not shift every later subtitle onto the wrong timestamp.
+# Prints the lines it found, numbered, in order.
+# Usage: _align_numbered <numbered_input> <raw_answer>
+_align_numbered() {
+    awk '
+    { sub(/\r$/, "") }
+    FILENAME == ARGV[1] { n = $0; sub(/:.*/, "", n); order[++total] = n; want[n] = 1; next }
+    /^[[:space:]]*```/ { next }
+    /^[[:space:]]*$/ { last = ""; next }
+    {
+        plain[++lines] = $0
+        if (match($0, /^[[:space:]]*[0-9]+[:.)][[:space:]]*/)) {
+            n = substr($0, 1, RLENGTH); gsub(/[^0-9]/, "", n); n = (n + 0) ""
+            if (n in want) {
+                text = substr($0, RLENGTH + 1); last = ""
+                if (text != "" && !(n in got)) { got[n] = text; matched++; last = n }
+                next
+            }
+        }
+        # A real line break instead of the <br> marker
+        if (last != "") got[last] = got[last] " <br> " $0
+    }
+    END {
+        # Numbers dropped or restarted from 1: only trusted when nothing is missing
+        if (!matched && lines == total)
+            for (i = 1; i <= total; i++) { sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", plain[i]); got[order[i]] = plain[i] }
+        for (i = 1; i <= total; i++) if (got[order[i]] != "") print order[i] ": " got[order[i]]
+    }' "$1" "$2"
+}
+
+# Translate one batch of numbered lines; the output always holds every line.
+# Lines the model left out are asked for once more, then kept as they were.
+# Fails only when nothing at all was translated.
+# Usage: _translate_numbered <input> <output> <src> <target> <provider>
+_translate_numbered() {
+    local input="$1" output="$2" src_lang="$3" target_lang="$4" provider="$5"
+    local raw="${output%.txt}_raw.txt" missing="${output%.txt}_missing.txt"
+    local expected got rc=0
+    expected=$(wc -l < "$input" | tr -d ' ')
+
+    _translate_dispatch "$input" "$raw" "$src_lang" "$target_lang" "$provider" || rc=1
+    [[ $rc -eq 0 ]] && _align_numbered "$input" "$raw" > "$output"
+    if [[ $rc -ne 0 || ! -s "$output" ]]; then
+        rm -f "$raw" "$output"
+        return 1
+    fi
+
+    _missing_lines() {
+        awk 'FILENAME == ARGV[1] { n = $0; sub(/:.*/, "", n); have[n] = 1; next }
+             { n = $0; sub(/:.*/, "", n) } !(n in have)' "$output" "$input" > "$missing"
+    }
+    got=$(wc -l < "$output" | tr -d ' ')
+    if [[ $got -lt $expected ]]; then
+        warn "LLM returned $got/$expected blocks — asking again for the missing ones"
+        _missing_lines
+        if _translate_dispatch "$missing" "$raw" "$src_lang" "$target_lang" "$provider"; then
+            _align_numbered "$missing" "$raw" >> "$output"
+        fi
+        _missing_lines
+        if [[ -s "$missing" ]]; then
+            warn "$(wc -l < "$missing" | tr -d ' ') of $expected blocks not translated — kept in the original language"
+            cat "$missing" >> "$output"
+        fi
+        sort -n -o "$output" "$output"
+    fi
+    rm -f "$raw" "$missing"
 }
 
 # Get max_tokens for a provider, respecting user override
@@ -893,6 +1012,13 @@ translate_with_google() {
         progress "$bend" "$num_chunks" "Translating"
     done
 
+    # Asked too fast, Google refuses some chunks: give those a second chance.
+    for ((i=0; i<num_chunks; i++)); do
+        [[ -s "${chunk_prefix}_${i}_out.txt" ]] && continue
+        trans -b "${src_lang}:${target_lang}" -i "${chunk_prefix}_${i}.txt" \
+            > "${chunk_prefix}_${i}_out.txt" 2>/dev/null || true
+    done
+
     # A failed translate-shell process still leaves an empty redirected file.
     # Do not rebuild an apparently successful SRT entirely from source text.
     local translated_chunks=0
@@ -913,7 +1039,7 @@ translate_with_google() {
     done < "$map_file"
 
     local -a replacements=()
-    local map_idx=0
+    local map_idx=0 untranslated=0
     for ((i=0; i<num_chunks; i++)); do
         local chunk_out="${chunk_prefix}_${i}_out.txt"
         local chunk_in="${chunk_prefix}_${i}.txt"
@@ -946,6 +1072,7 @@ translate_with_google() {
                     replacements[${orig_line_nums[$map_idx]}]="${trans_lines[$j]}"
                 else
                     replacements[${orig_line_nums[$map_idx]}]="${orig_lines[$j]}"
+                    ((untranslated++)) || true
                 fi
             fi
             ((map_idx++)) || true
@@ -953,6 +1080,8 @@ translate_with_google() {
 
         rm -f "$chunk_in" "$chunk_out"
     done
+
+    [[ $untranslated -gt 0 ]] && warn "$untranslated of $total_text lines not translated — kept in the original language"
 
     # Write output: copy original, replacing text lines
     local lineno=0
@@ -1083,7 +1212,7 @@ translate_with_zai_codeplan() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sf "https://api.z.ai/api/coding/paas/v4/chat/completions" \
+    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.z.ai/api/coding/paas/v4/chat/completions" \
         -H "Authorization: Bearer $ZAI_API_KEY" \
         -H "Content-Type: application/json" \
         -d "{
@@ -1114,21 +1243,24 @@ translate_with_openai() {
     local prompt
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
+    # GPT-5 and o-series models refuse max_tokens and any temperature but their own
+    local temperature=', "temperature": 0.3'
+    case "$model" in gpt-[5-9]*|o[0-9]*) temperature="" ;; esac
+
     local escaped_content
     escaped_content=$(printf '%s\n\n%s' "$prompt" "$(cat "$input")" | jq -sR .)
 
     local resp
-    resp=$(api_retry curl -sf "https://api.openai.com/v1/chat/completions" \
+    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.openai.com/v1/chat/completions" \
         -H "Authorization: Bearer $OPENAI_API_KEY" \
         -H "Content-Type: application/json" \
         -d "{
             \"model\": \"$model\",
-            \"max_tokens\": $(_max_tokens_for openai),
+            \"max_completion_tokens\": $(_max_tokens_for openai),
             \"messages\": [
                 {\"role\": \"system\", \"content\": \"You are a professional subtitle translator. Preserve all SRT formatting exactly.\"},
                 {\"role\": \"user\", \"content\": $escaped_content}
-            ],
-            \"temperature\": 0.3
+            ]$temperature
         }") || { err "OpenAI API error"; return 1; }
 
     local content
@@ -1150,7 +1282,7 @@ translate_with_claude() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sf "https://api.anthropic.com/v1/messages" \
+    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.anthropic.com/v1/messages" \
         -H "x-api-key: $ANTHROPIC_API_KEY" \
         -H "anthropic-version: 2023-06-01" \
         -H "Content-Type: application/json" \
@@ -1181,7 +1313,7 @@ translate_with_mistral() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sf "https://api.mistral.ai/v1/chat/completions" \
+    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.mistral.ai/v1/chat/completions" \
         -H "Authorization: Bearer $MISTRAL_API_KEY" \
         -H "Content-Type: application/json" \
         -d "{
@@ -1212,7 +1344,7 @@ translate_with_gemini() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sf "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$GEMINI_API_KEY" \
+    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$GEMINI_API_KEY" \
         -H "Content-Type: application/json" \
         -d "{
             \"contents\": [{
@@ -1300,7 +1432,8 @@ transcribe_with_whisper() {
             whisper_cmd="uvx --from openai-whisper whisper"
             info "Using uvx openai-whisper"
         else
-            die "whisper not available. Install: pip install openai-whisper (or: uvx openai-whisper)"
+            err "whisper not available. Install: pip install openai-whisper (or: uvx openai-whisper)"
+            return 1
         fi
     fi
 
@@ -1332,7 +1465,7 @@ transcribe_with_openai_api() {
 
     # Use dedicated transcription key, fall back to general OpenAI key
     local api_key="${OPENAI_WHISPER_API_KEY:-${OPENAI_API_KEY:-}}"
-    [[ -z "$api_key" ]] && die "OPENAI_WHISPER_API_KEY or OPENAI_API_KEY required for openai-api transcription"
+    [[ -z "$api_key" ]] && { err "OPENAI_WHISPER_API_KEY or OPENAI_API_KEY required for openai-api transcription"; return 1; }
 
     # Check file size (25MB limit)
     local filesize
@@ -1343,7 +1476,7 @@ transcribe_with_openai_api() {
     fi
 
     info "Transcribing via OpenAI API..."
-    local curl_args=(-sf "https://api.openai.com/v1/audio/transcriptions"
+    local curl_args=(-sS --fail-with-body --connect-timeout 15 "https://api.openai.com/v1/audio/transcriptions"
         -H "Authorization: Bearer $api_key"
         -F "file=@${audio}"
         -F "model=whisper-1"
@@ -1389,7 +1522,7 @@ transcribe_video() {
         rm -f "$audio_file"
         if validate_srt "$output"; then
             local sub_count
-            sub_count=$(tr -d '\r' < "$output" | grep -cE '^[0-9]+$' 2>/dev/null || echo "0")
+            sub_count=$(tr -d '\r' < "$output" | grep -cE '^[0-9]+$' 2>/dev/null || true)
             log "Transcription OK: $sub_count subtitles generated"
             return 0
         else
@@ -1420,6 +1553,11 @@ translate_subtitle() {
 
         local block_count
         block_count=$(_srt_extract_for_translation "$input" "$structure_file" "$text_file")
+        if [[ "$block_count" -eq 0 ]]; then
+            rm -f "$structure_file" "$text_file"
+            err "No SRT subtitles found in: $input"
+            return 1
+        fi
         info "$block_count subtitle blocks to translate"
 
         local total_lines
@@ -1438,31 +1576,10 @@ translate_subtitle() {
 
         if [[ $total_lines -le $single_call_threshold ]]; then
             # Single call — translate all text at once
-            if ! _translate_dispatch "$text_file" "$text_translated" "$src_lang" "$target_lang" "$provider"; then
+            if ! _translate_numbered "$text_file" "$text_translated" "$src_lang" "$target_lang" "$provider"; then
                 rm -f "$structure_file" "$text_file" "$text_translated"
                 err "Translation provider failed"
                 return 1
-            fi
-
-            # If LLM truncated output, retry the missing portion
-            if [[ -s "$text_translated" ]]; then
-                local translated_count
-                translated_count=$(grep -cvE '^[[:space:]]*$|^\`\`\`' "$text_translated" 2>/dev/null || echo "0")
-                if [[ $translated_count -gt 0 && $translated_count -lt $block_count ]]; then
-                    warn "LLM returned $translated_count/$block_count blocks — retrying missing portion"
-                    local remaining_file="$CACHE_DIR/translate_remaining_$$.txt"
-                    local remaining_out="$CACHE_DIR/translate_remaining_out_$$.txt"
-                    sed -n "$((translated_count + 1)),\$p" "$text_file" > "$remaining_file"
-                    if _translate_dispatch "$remaining_file" "$remaining_out" "$src_lang" "$target_lang" "$provider" 2>/dev/null && [[ -s "$remaining_out" ]]; then
-                        cat "$remaining_out" >> "$text_translated"
-                        local retry_count
-                        retry_count=$(grep -cvE '^[[:space:]]*$|^\`\`\`' "$remaining_out" 2>/dev/null || echo "0")
-                        info "Retry OK: recovered $retry_count blocks"
-                    else
-                        warn "Retry failed — missing blocks will use original text"
-                    fi
-                    rm -f "$remaining_file" "$remaining_out"
-                fi
             fi
         else
             # Very large file — chunk text lines and translate in batches
@@ -1483,7 +1600,7 @@ translate_subtitle() {
                     local chunk_in="$CACHE_DIR/text_chunk_$$_${i}.txt"
                     local chunk_out="$CACHE_DIR/text_chunk_$$_${i}_out.txt"
                     sed -n "${start},$((start + chunk_size - 1))p" "$text_file" > "$chunk_in"
-                    _translate_dispatch "$chunk_in" "$chunk_out" "$src_lang" "$target_lang" "$provider" &
+                    _translate_numbered "$chunk_in" "$chunk_out" "$src_lang" "$target_lang" "$provider" &
                     pids+=($!)
                 done
 
@@ -1503,17 +1620,9 @@ translate_subtitle() {
                 if [[ -s "$chunk_out" ]]; then
                     cat "$chunk_out" >> "$text_translated"
                     successful_chunks=$((successful_chunks + 1))
-                    # Detect truncated LLM output and pad with original text to maintain alignment
-                    local out_count in_count
-                    out_count=$(grep -cvE '^[[:space:]]*$|^\`\`\`' "$chunk_out" 2>/dev/null || echo "0")
-                    in_count=$(wc -l < "$chunk_in" | tr -d ' ')
-                    if [[ $out_count -gt 0 && $out_count -lt $in_count ]]; then
-                        warn "Chunk $((i+1)): LLM returned $out_count/$in_count lines — padding with original"
-                        tail -n "$((in_count - out_count))" "$chunk_in" >> "$text_translated"
-                    fi
                 elif [[ -s "$chunk_in" ]]; then
                     warn "Chunk $((i+1)) failed — retrying..."
-                    if _translate_dispatch "$chunk_in" "$chunk_out" "$src_lang" "$target_lang" "$provider" 2>/dev/null && [[ -s "$chunk_out" ]]; then
+                    if _translate_numbered "$chunk_in" "$chunk_out" "$src_lang" "$target_lang" "$provider"; then
                         cat "$chunk_out" >> "$text_translated"
                         successful_chunks=$((successful_chunks + 1))
                         info "Chunk $((i+1)) retry OK"
@@ -1656,7 +1765,8 @@ ${BOLD}OPTIONS${NC}
     --skip-steps <steps>      Skip steps in auto (comma-separated: download,translate,sync,mix,embed)
     --max-parallel <n>        Max parallel translation chunks (default: 3 LLM, 8 google)
     --resume                  Resume batch from previous state (skip already-completed files)
-    --keep-files              Keep intermediate subtitle files after auto (default: cleanup)
+    --keep-files              Keep the subtitle files auto creates (default: removed once
+                              embedded; files that were already there are never removed)
     --mix-translate           Force mix to translate target subtitle instead of searching/downloading
     --auto                    Automatically select most downloaded result
     --dry-run                 Display results without downloading
@@ -1817,17 +1927,29 @@ cmd_config() {
     if [[ "${CONFIG_SUBCMD:-}" == "set" ]]; then
         local key="$CONFIG_KEY" value="$CONFIG_VALUE"
         [[ -z "$key" ]] && die "Usage: subtool config set <KEY> <VALUE>"
-        # Update or add the key
-        # Escape key and value for safe sed replacement (handle |, \, &, /)
-        local escaped_key escaped_value
-        escaped_key=$(printf '%s\n' "$key" | sed -e 's/[].[\\/^$*|]/\\&/g')
-        escaped_value=$(printf '%s\n' "$value" | sed -e 's/[|\\&/]/\\&/g')
-        if grep -q "^${escaped_key}=" "$CONFIG_FILE" 2>/dev/null; then
-            sed -i.bak "s|^${escaped_key}=.*|${key}=\"${escaped_value}\"|" "$CONFIG_FILE" && rm -f "${CONFIG_FILE}.bak"
-        else
-            echo "${key}=\"${value}\"" >> "$CONFIG_FILE"
-        fi
-        log "Config: $key = $value"
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Invalid config key: $key"
+        # The file is sourced: escape what is special between double quotes
+        local escaped="$value"
+        escaped="${escaped//\\/\\\\}"
+        escaped="${escaped//\"/\\\"}"
+        escaped="${escaped//\$/\\\$}"
+        escaped="${escaped//\`/\\\`}"
+        local tmp_config="${CONFIG_FILE}.$$" line found=false
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" == "$key="* ]]; then
+                $found || printf '%s="%s"\n' "$key" "$escaped"
+                found=true
+            else
+                printf '%s\n' "$line"
+            fi
+        done < "$CONFIG_FILE" > "$tmp_config"
+        $found || printf '%s="%s"\n' "$key" "$escaped" >> "$tmp_config"
+        cat "$tmp_config" > "$CONFIG_FILE" && rm -f "$tmp_config"
+        chmod 600 "$CONFIG_FILE"
+        case "$key" in
+            *_KEY) log "Config: $key saved" ;;
+            *)     log "Config: $key = $value" ;;
+        esac
         return
     fi
 
@@ -1835,7 +1957,13 @@ cmd_config() {
     if [[ "${CONFIG_SUBCMD:-}" == "get" ]]; then
         local key="$CONFIG_KEY"
         [[ -z "$key" ]] && die "Usage: subtool config get <KEY>"
-        grep "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2- | tr -d '"' || echo ""
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Invalid config key: $key"
+        if grep -q "^${key}=" "$CONFIG_FILE" 2>/dev/null; then
+            # shellcheck source=/dev/null
+            (source "$CONFIG_FILE"; printf '%s\n' "${!key-}")
+        else
+            echo ""
+        fi
         return
     fi
 
@@ -1964,35 +2092,35 @@ parse_smart_query() {
 
     # S01E03-E08 (range)
     if [[ "$q" =~ [Ss]([0-9]{1,2})[Ee]([0-9]{1,3})-[Ee]?([0-9]{1,3}) ]]; then
-        PARSED_SEASON="${BASH_REMATCH[1]#0}"
-        PARSED_EPISODE="${BASH_REMATCH[2]#0}"
-        PARSED_EP_END="${BASH_REMATCH[3]#0}"
+        PARSED_SEASON=$((10#${BASH_REMATCH[1]}))
+        PARSED_EPISODE=$((10#${BASH_REMATCH[2]}))
+        PARSED_EP_END=$((10#${BASH_REMATCH[3]}))
         PARSED_MODE="range"
         q="${q//${BASH_REMATCH[0]}/}"
     # S01E03 (single episode)
     elif [[ "$q" =~ [Ss]([0-9]{1,2})[Ee]([0-9]{1,3}) ]]; then
-        PARSED_SEASON="${BASH_REMATCH[1]#0}"
-        PARSED_EPISODE="${BASH_REMATCH[2]#0}"
+        PARSED_SEASON=$((10#${BASH_REMATCH[1]}))
+        PARSED_EPISODE=$((10#${BASH_REMATCH[2]}))
         PARSED_MODE="episode"
         q="${q//${BASH_REMATCH[0]}/}"
     # S01 alone (full season)
     elif [[ "$q" =~ [Ss]([0-9]{1,2})([^0-9Ee]|$) ]]; then
-        PARSED_SEASON="${BASH_REMATCH[1]#0}"
+        PARSED_SEASON=$((10#${BASH_REMATCH[1]}))
         PARSED_MODE="season"
         # Remove "S01" from query by rebuilding without the match
         q=$(echo "$q" | sed -E 's/[Ss][0-9]{1,2}//g')
     # 1x03 format
-    elif [[ "$q" =~ ([0-9]{1,2})[xX]([0-9]{1,3}) ]]; then
-        PARSED_SEASON="${BASH_REMATCH[1]}"
-        PARSED_EPISODE="${BASH_REMATCH[2]}"
+    elif [[ "$q" =~ (^|[^0-9])([0-9]{1,2})[xX]([0-9]{1,3})($|[^0-9]) ]]; then
+        PARSED_SEASON=$((10#${BASH_REMATCH[2]}))
+        PARSED_EPISODE=$((10#${BASH_REMATCH[3]}))
         PARSED_MODE="episode"
-        q="${q//${BASH_REMATCH[0]}/}"
+        q="${q//${BASH_REMATCH[0]}/ }"
     # "saison 2 episode 5" / "season 2 ep 5" / "saison 2"
     elif [[ "$q" =~ [Ss]aison[[:space:]]+([0-9]+) ]] || [[ "$q" =~ [Ss]eason[[:space:]]+([0-9]+) ]]; then
-        PARSED_SEASON="${BASH_REMATCH[1]}"
+        PARSED_SEASON=$((10#${BASH_REMATCH[1]}))
         q="${q//${BASH_REMATCH[0]}/}"
         if [[ "$q" =~ [Ee]p(isode)?[[:space:]]*([0-9]+) ]]; then
-            PARSED_EPISODE="${BASH_REMATCH[2]}"
+            PARSED_EPISODE=$((10#${BASH_REMATCH[2]}))
             PARSED_MODE="episode"
             q="${q//${BASH_REMATCH[0]}/}"
         else
@@ -2037,7 +2165,7 @@ show_parsed() {
 
 # ── Command: get (smart) ─────────────────────────────────────────────────────
 cmd_get() {
-    _multi_lang_dispatch cmd_get && return
+    _multi_lang_dispatch cmd_get && return "$MULTI_LANG_RC"
     # Direct URL download mode
     if [[ -n "${SUBTITLE_URL:-}" ]]; then
         [[ -z "$LANG_TARGET" ]] && die "Specify -l <lang> or set DEFAULT_LANG in config"
@@ -2113,8 +2241,12 @@ cmd_get() {
                 ep_str=$(printf "S%02dE%02d" "$PARSED_SEASON" "$ep")
                 printf "\n${BOLD}── $ep_str ──${NC}\n"
 
-                local results
-                if results=$(search_all_sources "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$ep" 2>/dev/null); then
+                local results search_rc=0
+                results=$(search_all_sources "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$ep" 2>/dev/null) || search_rc=$?
+                if [[ $search_rc -eq 2 ]]; then
+                    warn "$ep_str: search failed, source unreachable (details: subtool search)"
+                    ((fail++)) || true
+                elif [[ $search_rc -eq 0 ]]; then
                     local first
                     first=$(echo "$results" | head -1)
                     [[ -z "$first" ]] && { warn "$ep_str: no results"; ((fail++)) || true; continue; }
@@ -2174,13 +2306,14 @@ cmd_get() {
             header "Result"
             log "Downloaded: $success | Translated: $translated | Failed: $fail"
             log "Directory: $season_dir"
+            [[ $fail -eq 0 ]] || return 1
             ;;
     esac
 }
 
 # ── Command: search ──────────────────────────────────────────────────────────
 cmd_search() {
-    _multi_lang_dispatch cmd_search && return
+    _multi_lang_dispatch cmd_search && return "$MULTI_LANG_RC"
     [[ -z "$SEARCH_QUERY" && -z "$IMDB_ID" ]] && die "Specify --query or --imdb"
     [[ -z "$LANG_TARGET" ]] && die "Specify -l <lang> or set DEFAULT_LANG in config"
 
@@ -2193,8 +2326,17 @@ cmd_search() {
 
     # Login OpenSubtitles if possible
 
-    local results
-    if results=$(search_all_sources "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$EPISODE"); then
+    local results search_rc=0
+    results=$(search_all_sources "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$EPISODE") || search_rc=$?
+    if [[ $search_rc -eq 2 ]]; then
+        err "Search failed: a source could not be reached (this doesn't mean there are no subtitles)"
+        return 1
+    fi
+    if $JSON_OUTPUT && [[ $search_rc -ne 0 ]]; then
+        echo "[]"
+        return 0
+    fi
+    if [[ $search_rc -eq 0 ]]; then
         # JSON mode: just output and exit (no download)
         if $JSON_OUTPUT; then
             select_subtitle "$results"
@@ -2216,6 +2358,8 @@ cmd_search() {
                 err "Download failed"
                 return 1
             fi
+        elif ! $DRY_RUN; then
+            return 1
         fi
     else
         warn "No subtitles found for '$query' in '$LANG_TARGET'"
@@ -2251,8 +2395,10 @@ cmd_search() {
 
                     log "Downloading subtitles ($fallback_lang)..."
                     if download_subtitle "$selected" "$tmp_src"; then
-                        translate_subtitle "$tmp_src" "$output" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER"
+                        local translate_rc=0
+                        translate_subtitle "$tmp_src" "$output" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER" || translate_rc=1
                         rm -f "$tmp_src"
+                        return $translate_rc
                     else
                         err "Download failed"
                         return 1
@@ -2264,15 +2410,23 @@ cmd_search() {
             fi
         else
             info "Use --force-translate to search in English and translate with AI"
+            return 1
         fi
     fi
 }
 
 # ── Command: batch (full season) ─────────────────────────────────────────────
 cmd_batch() {
-    _multi_lang_dispatch cmd_batch && return
+    _multi_lang_dispatch cmd_batch && return "$MULTI_LANG_RC"
     [[ -z "$SEARCH_QUERY" && -z "$IMDB_ID" ]] && die "Specify --query or --imdb"
     [[ -z "$LANG_TARGET" ]] && die "Specify -l <lang> or set DEFAULT_LANG in config"
+    if [[ -z "$SEASON" ]]; then
+        # "Dark S01" says it all
+        parse_smart_query "${SEARCH_QUERY:-}"
+        SEARCH_QUERY="$PARSED_TITLE"
+        SEASON="$PARSED_SEASON"
+        [[ -n "$PARSED_IMDB" ]] && IMDB_ID="$PARSED_IMDB"
+    fi
     [[ -z "$SEASON" ]] && die "Specify --season"
 
     local query="${SEARCH_QUERY:-}"
@@ -2294,8 +2448,12 @@ cmd_batch() {
         ep_str=$(printf "S%02dE%02d" "$SEASON" "$ep")
         printf "\n${BOLD}── $ep_str ──${NC}\n"
 
-        local results
-        if results=$(search_all_sources "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$ep" 2>/dev/null); then
+        local results search_rc=0
+        results=$(search_all_sources "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$ep" 2>/dev/null) || search_rc=$?
+        if [[ $search_rc -eq 2 ]]; then
+            warn "$ep_str: search failed, source unreachable (details: subtool search)"
+            ((fail++)) || true
+        elif [[ $search_rc -eq 0 ]]; then
             # Take the first result automatically in batch
             local first
             first=$(echo "$results" | head -1)
@@ -2369,11 +2527,12 @@ cmd_batch() {
     header "Result"
     log "Downloaded: $success | Translated: $translated | Failed: $fail"
     log "Directory: $season_dir"
+    [[ $fail -eq 0 ]]
 }
 
 # ── Command: scan (auto-download from video folder) ──────────────────────────
 cmd_scan() {
-    _multi_lang_dispatch cmd_scan && return
+    _multi_lang_dispatch cmd_scan && return "$MULTI_LANG_RC"
     # Auto-detect: if FILE_PATH was set (positional arg), treat it as directory for scan
     if [[ -z "$SCAN_DIR" && -n "$FILE_PATH" ]]; then
         SCAN_DIR="$FILE_PATH"
@@ -2446,7 +2605,11 @@ cmd_scan() {
         local found=false
 
         # Try to find subtitles in target language
-        if results=$(search_all_sources "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null); then
+        local search_rc=0
+        results=$(search_all_sources "$PARSED_TITLE" "$LANG_TARGET" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null) || search_rc=$?
+        [[ $search_rc -eq 2 ]] && warn "Search failed, source unreachable (details: subtool search)"
+        [[ $search_rc -eq 1 ]] && warn "No subtitles found in '$LANG_TARGET'"
+        if [[ $search_rc -eq 0 ]]; then
             local first
             first=$(echo "$results" | head -1)
             if [[ -n "$first" ]]; then
@@ -2477,7 +2640,7 @@ cmd_scan() {
             if $fallback_found; then
                 local first
                 first=$(echo "$fallback_results" | head -1)
-                local tmp_src="${CACHE_DIR}/scan_tmp.${fallback_lang}.srt"
+                local tmp_src="${CACHE_DIR}/scan_tmp_$$.${fallback_lang}.srt"
                 if download_subtitle "$first" "$tmp_src" 2>/dev/null; then
                     if translate_subtitle "$tmp_src" "$srt_path" "$fallback_lang" "$LANG_TARGET" "$AI_PROVIDER" 2>/dev/null; then
                         log "Translated ($fallback_lang->$LANG_TARGET): $srt_path"
@@ -2504,11 +2667,12 @@ cmd_scan() {
     else
         log "Total: $total | Downloaded: $success | Translated: $translated | Skips: $skip | Failed: $fail"
     fi
+    [[ $fail -eq 0 ]]
 }
 
 # ── Command: auto (all-in-one: download + translate + embed) ──────────────────
 cmd_auto() {
-    _multi_lang_dispatch cmd_auto && return
+    _multi_lang_dispatch cmd_auto && return "$MULTI_LANG_RC"
     local target="$LANG_TARGET"
     [[ -z "$target" ]] && die "Specify -l <lang> or set DEFAULT_LANG in config"
 
@@ -2569,6 +2733,7 @@ cmd_auto() {
     fi
 
     local success=0 fail=0 skip=0 total=0
+    EMBED_FAILURES=0
 
     # Batch resume: track completed files in directory/playlist mode
     local batch_state=""
@@ -2598,6 +2763,7 @@ cmd_auto() {
                 video_files+=("$line")
             else
                 warn "Playlist: file not found: $line"
+                ((fail++)) || true
             fi
         done < "$PLAYLIST_FILE"
     else
@@ -2612,7 +2778,7 @@ cmd_auto() {
 
     # Bash 3.2 treats an empty array expansion as an unbound variable under
     # `set -u`, even when the array was explicitly initialized.
-    [[ $total -eq 0 ]] && return 0
+    [[ $total -eq 0 ]] && { [[ $fail -eq 0 ]]; return; }
 
     for video_file in "${video_files[@]}"; do
         local dir_name base_name name_no_ext
@@ -2622,8 +2788,18 @@ cmd_auto() {
 
         local target_srt="${dir_name}/${name_no_ext}.${target}.srt"
 
-        # Batch resume: skip already-completed files
-        if [[ -n "$batch_state" && -f "$batch_state" ]] && grep -qFx "$base_name" "$batch_state" 2>/dev/null; then
+        # Subtitles that were here before this run belong to the user
+        AUTO_OWN_FILES=()
+        local own_file
+        for own_file in "${dir_name}/${name_no_ext}".*.srt; do
+            [[ -f "$own_file" ]] && AUTO_OWN_FILES+=("$own_file")
+        done
+        _LAST_EMBED_OK=true
+
+        # Batch resume: skip already-completed files. The same file name can
+        # exist in another folder, and each language is a job of its own.
+        local batch_key="${target}:${video_file#"$SCAN_DIR"/}"
+        if [[ -n "$batch_state" && -f "$batch_state" ]] && grep -qFx -- "$batch_key" "$batch_state" 2>/dev/null; then
             debug "Batch resume: skipping $base_name (already completed)" || true
             ((skip++)) || true
             continue
@@ -2701,7 +2877,7 @@ cmd_auto() {
                             local _mix_idx
                             if _mix_idx=$(_find_subtitle_stream_index "$video_file" "$MIX_LANG") && [[ "$_mix_idx" != "$embedded_idx" ]]; then
                                 mix_existing_srt="${dir_name}/${name_no_ext}.${MIX_LANG}.srt"
-                                if ffmpeg -v error -i "$video_file" -map "0:${_mix_idx}" -c:s srt "$mix_existing_srt" -y 2>/dev/null && [[ -s "$mix_existing_srt" ]]; then
+                                if [[ -s "$mix_existing_srt" ]] || { ffmpeg -v error -i "$video_file" -map "0:${_mix_idx}" -c:s srt "$mix_existing_srt" -y 2>/dev/null && [[ -s "$mix_existing_srt" ]]; }; then
                                     mix_existing_lang="$MIX_LANG"
                                     log "Extracted embedded subtitle ($MIX_LANG, stream $_mix_idx): $(basename "$mix_existing_srt")"
                                 else
@@ -2720,7 +2896,7 @@ cmd_auto() {
                                 _s_lang2=$(_iso639_2_to_lang "$_s_lang")
                                 [[ "$_s_lang2" == "$target" ]] && continue
                                 mix_existing_srt="${dir_name}/${name_no_ext}.${_s_lang2}.srt"
-                                if ffmpeg -v error -i "$video_file" -map "0:${_s_idx}" -c:s srt "$mix_existing_srt" -y 2>/dev/null && [[ -s "$mix_existing_srt" ]]; then
+                                if [[ -s "$mix_existing_srt" ]] || { ffmpeg -v error -i "$video_file" -map "0:${_s_idx}" -c:s srt "$mix_existing_srt" -y 2>/dev/null && [[ -s "$mix_existing_srt" ]]; }; then
                                     mix_existing_lang="$_s_lang2"
                                     log "Extracted embedded subtitle ($_s_lang2, stream $_s_idx): $(basename "$mix_existing_srt")"
                                     break
@@ -2752,7 +2928,7 @@ cmd_auto() {
                     fi
                     # Clean up extracted mix source if it differs from mix_source_srt (e.g. _auto_mix used download instead)
                     [[ -n "$mix_existing_srt" && -f "$mix_existing_srt" ]] && _auto_cleanup "$mix_existing_srt"
-                    [[ -n "$batch_state" ]] && echo "$base_name" >> "$batch_state"
+                    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
                     continue
                 fi
             fi
@@ -2794,7 +2970,10 @@ cmd_auto() {
           if [[ -n "$PARSED_TITLE" || -n "$PARSED_IMDB" ]]; then
             # Try target language first
             local results=""
-            if results=$(search_all_sources "$PARSED_TITLE" "$target" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null); then
+            local search_rc=0
+            results=$(search_all_sources "$PARSED_TITLE" "$target" "$PARSED_IMDB" "$PARSED_SEASON" "$PARSED_EPISODE" 2>/dev/null) || search_rc=$?
+            [[ $search_rc -eq 2 ]] && warn "Subtitle search failed, source unreachable (details: subtool search)"
+            if [[ $search_rc -eq 0 ]]; then
                 local first
                 first=$(echo "$results" | head -1)
                 if [[ -n "$first" ]]; then
@@ -2836,7 +3015,7 @@ cmd_auto() {
                             [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                             [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"
                         fi
-                        [[ -n "$batch_state" ]] && echo "$base_name" >> "$batch_state"
+                        [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
                         continue
                     fi
                 fi
@@ -2955,7 +3134,7 @@ cmd_auto() {
                             [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                             [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"
                         fi
-                        [[ -n "$batch_state" ]] && echo "$base_name" >> "$batch_state"
+                        [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
                         continue
                     else
                         # Transcribed in different language — pass to translation step
@@ -3045,7 +3224,7 @@ cmd_auto() {
                         _auto_cleanup "$target_srt" "$existing_srt"
                     [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                 fi
-                [[ -n "$batch_state" ]] && echo "$base_name" >> "$batch_state"
+                [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
                 continue
             else
                 warn "Translation failed: $base_name"
@@ -3065,13 +3244,21 @@ cmd_auto() {
     printf "\n"
     header "Auto result"
     log "Total: $total | OK: $success | Skips: $skip | Failed: $fail"
+    [[ $EMBED_FAILURES -gt 0 ]] && warn "$EMBED_FAILURES video(s) could not be written: the subtitles are next to them"
+    [[ $fail -eq 0 && $EMBED_FAILURES -eq 0 ]]
 }
 
-# Helper for auto-cleanup (remove SRT files after successful embed)
+# Helper for auto-cleanup (remove the SRT files this run created, after a
+# successful embed). Files that were there before are never removed.
+AUTO_OWN_FILES=()
 _auto_cleanup() {
     $KEEP_FILES && return 0
     local files_to_remove=("$@")
+    local f own_file
     for f in "${files_to_remove[@]}"; do
+        for own_file in ${AUTO_OWN_FILES[@]+"${AUTO_OWN_FILES[@]}"}; do
+            [[ "$f" == "$own_file" ]] && continue 2
+        done
         if [[ -f "$f" ]]; then
             rm -f "$f"
             debug "Cleanup: removed $(basename "$f")" || true
@@ -3346,28 +3533,36 @@ _shift_srt_inplace() {
     [[ -z "$shift_ms" || "$shift_ms" == "0" ]] && return 0
     [[ ! -f "$file" ]] && return 1
     local tmp="${file}.shifted.$$"
-    awk -v shift="$shift_ms" '
-    function ts2ms(ts,    a, b) {
-        split(ts, a, ":")
-        split(a[3], b, ",")
-        return a[1]*3600000 + a[2]*60000 + b[1]*1000 + b[2]
+    # Fails when no timestamp was found: nothing was shifted
+    if awk -v shift="$shift_ms" '
+    # Whole numbers only: where the decimal sign is a comma, awk reads "3.5" as 3
+    function ts2ms(ts,    a, n) {
+        n = split(ts, a, /[:,.]/)
+        return (n == 4 ? a[1]*3600000 : 0) + a[n-2]*60000 + a[n-1]*1000 + a[n]
     }
-    function ms2ts(ms,    h, m, s) {
+    function ms2ts(ms, sep,    h, m, s) {
         if (ms < 0) ms = 0
         h = int(ms / 3600000); ms = ms % 3600000
         m = int(ms / 60000); ms = ms % 60000
         s = int(ms / 1000); ms = ms % 1000
-        return sprintf("%02d:%02d:%02d,%03d", h, m, s, ms)
+        return sprintf("%02d:%02d:%02d%s%03d", h, m, s, sep, ms)
     }
-    /^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}/ {
-        split($0, parts, " --> ")
-        start = ts2ms(parts[1]) + shift
-        end = ts2ms(parts[2]) + shift
-        print ms2ts(start) " --> " ms2ts(end)
+    match($0, /^([0-9]+:)?[0-9][0-9]:[0-9][0-9][,.][0-9][0-9][0-9] --> ([0-9]+:)?[0-9][0-9]:[0-9][0-9][,.][0-9][0-9][0-9]/) {
+        head = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1)
+        sep = index(head, ",") ? "," : "."
+        split(head, parts, " --> ")
+        print ms2ts(ts2ms(parts[1]) + shift, sep) " --> " ms2ts(ts2ms(parts[2]) + shift, sep) rest
+        shifted++
         next
     }
     { print }
-    ' "$file" > "$tmp" && mv "$tmp" "$file"
+    END { exit !shifted }
+    ' "$file" > "$tmp"; then
+        mv "$tmp" "$file"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 # Helper for auto-sync (sync subtitle with video via ffsubsync)
@@ -3414,7 +3609,7 @@ _auto_sync() {
     local sync_log
     sync_log=$(mktemp -t subtool_sync.XXXXXX 2>/dev/null) || sync_log="/dev/null"
     local sync_ok=false
-    if "${ffsubsync_cmd[@]}" "$sync_ref" -i "$sub" -o "$synced" "${ref_stream_args[@]}" 2>&1 | tee "$sync_log" >&2; then
+    if "${ffsubsync_cmd[@]}" "$sync_ref" -i "$sub" -o "$synced" ${ref_stream_args[@]+"${ref_stream_args[@]}"} 2>&1 | tee "$sync_log" >&2; then
         if [[ -s "$synced" ]]; then
             mv "$synced" "$sub"
             log "Sync OK: $(basename "$sub")"
@@ -3432,7 +3627,7 @@ _auto_sync() {
     if $sync_ok; then
         # ffsubsync wraps lines, so just match the start of the warning string
         local skipped_neg
-        skipped_neg=$(grep -c "Skipped subtitle at index" "$sync_log" 2>/dev/null || echo 0)
+        skipped_neg=$(grep -c "Skipped subtitle at index" "$sync_log" 2>/dev/null || true)
         skipped_neg="${skipped_neg//[^0-9]/}"
         if [[ -n "$skipped_neg" && "$skipped_neg" -ge 3 ]]; then
             warn "Sync dropped $skipped_neg subtitle block(s). ffsubsync may have over-shifted —"
@@ -3469,7 +3664,7 @@ _auto_sync() {
 _count_srt_blocks() {
     local file="$1"
     [[ -f "$file" ]] || { echo 0; return 0; }
-    sed '1s/^\xef\xbb\xbf//' "$file" 2>/dev/null | tr -d '\r' | grep -cE '^[0-9]+$' 2>/dev/null || echo 0
+    sed '1s/^\xef\xbb\xbf//' "$file" 2>/dev/null | tr -d '\r' | grep -cE '^[0-9]+$' 2>/dev/null || true
 }
 
 # Apply only the AUTO_SYNC_SHIFT (no ffsubsync). For use when the sync step is
@@ -3622,6 +3817,7 @@ _detect_stream_lang() {
 }
 
 # Helper for auto-embed (embed srt into video, replace original)
+STRIPPED_VIDEOS=$'\n'
 _auto_embed() {
     local video="$1" sub="$2" lang="$3" title_override="${4:-}"
     local make_default="${5:-true}"
@@ -3638,10 +3834,15 @@ _auto_embed() {
     local sub_count
     sub_count=$(echo "$streams_json" | jq '.streams | length' 2>/dev/null || echo "0")
 
-    # Strip existing subtitle tracks if requested
-    if [[ "$STRIP_EXISTING" == "true" && "$sub_count" -gt 0 ]]; then
+    # Strip existing subtitle tracks if requested — once per video, or the second
+    # language of `-l fr,es` would remove the track the first one just added
+    local strip_now="$STRIP_EXISTING"
+    case "$STRIPPED_VIDEOS" in *$'\n'"$video"$'\n'*) strip_now=false ;; esac
+    [[ "$strip_now" == "true" ]] && STRIPPED_VIDEOS+="$video"$'\n'
+    if [[ "$strip_now" == "true" && "$sub_count" -gt 0 ]]; then
         local vext_strip="${video##*.}"
         local stripped_video="${video%.${vext_strip}}.stripped.${vext_strip}"
+        PARTIAL_VIDEO="$stripped_video"
         info "Stripping $sub_count existing subtitle track(s): $(basename "$video")"
         if ffmpeg -v quiet -i "$video" -map 0 -map -0:s -c copy "$stripped_video" -y 2>/dev/null && [[ -s "$stripped_video" ]]; then
             mv "$stripped_video" "$video"
@@ -3661,6 +3862,7 @@ _auto_embed() {
 
     local vext="${video##*.}"
     local tmp_video="${video%.${vext}}.tmp.${vext}"
+    PARTIAL_VIDEO="$tmp_video"
     # MP4/M4V need mov_text codec, MKV/others use srt
     local sub_codec="srt"
     case "$vext" in
@@ -3722,13 +3924,19 @@ _auto_embed() {
 
 # Helper: embed target subtitle + optional source lang + optional mix as separate tracks
 # Usage: _auto_embed_with_mix <video> <target_srt> <target_lang> [mix_srt] [mix_title] [source_srt] [source_lang]
+_LAST_EMBED_OK=true
+EMBED_FAILURES=0
 _auto_embed_with_mix() {
     local video="$1" target_srt="$2" target_lang="$3"
     local mix_srt="${4:-}" mix_title="${5:-}"
     local source_srt="${6:-}" source_lang="${7:-}"
 
     # Embed target subtitle first (handles --strip-existing)
-    _auto_embed "$video" "$target_srt" "$target_lang" "" || return 1
+    _auto_embed "$video" "$target_srt" "$target_lang" "" || {
+        _LAST_EMBED_OK=false
+        ((EMBED_FAILURES++)) || true
+        return 1
+    }
 
     local _save_strip="$STRIP_EXISTING" _save_force="$FORCE_EMBED"
     STRIP_EXISTING=false
@@ -3752,7 +3960,7 @@ _auto_embed_with_mix() {
 
 # ── Command: translate ───────────────────────────────────────────────────────
 cmd_translate() {
-    _multi_lang_dispatch cmd_translate && return
+    _multi_lang_dispatch cmd_translate && return "$MULTI_LANG_RC"
     [[ -z "$FILE_PATH" ]] && die "Specify a file (e.g., subtool $COMMAND file.srt)"
     [[ -z "$LANG_TARGET" ]] && die "Specify -l <lang> or set DEFAULT_LANG in config"
     [[ ! -f "$FILE_PATH" ]] && die "File not found: $FILE_PATH"
@@ -3809,7 +4017,7 @@ cmd_info() {
     local encoding
     encoding=$(file --mime-encoding "$FILE_PATH" 2>/dev/null | awk -F': ' '{print $2}' || echo "unknown")
     line_count=$(wc -l < "$FILE_PATH" | tr -d ' ')
-    sub_count=$(sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | grep -cE '^[0-9]+$' 2>/dev/null || echo "0")
+    sub_count=$(sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | grep -cE '^[0-9]+$' 2>/dev/null || true)
 
     # First and last timestamp (format: HH:MM:SS,mmm --> HH:MM:SS,mmm)
     local first_ts last_ts
@@ -3879,15 +4087,15 @@ cmd_clean() {
 
     local html_count hi_count
     html_count=$(grep -cE '<[^>]+>' "$FILE_PATH" || true)
-    hi_count=$(grep -cE '^\s*[\[\(].*[\]\)]' "$FILE_PATH" || true)
+    hi_count=$(grep -cE '^[[:space:]]*[[(].*[])]' "$FILE_PATH" || true)
 
     [[ "$html_count" -gt 0 ]] && echo "  HTML tags removed: $html_count" >&2
     [[ "$hi_count" -gt 0 ]] && echo "  HI/SDH tags removed: $hi_count" >&2
 
-    # Clean via sed pipeline
-    sed -E \
+    # Clean via sed pipeline (CRLF first: awk would see no blank line, so one single block)
+    sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | sed -E \
         -e 's/<[^>]+>//g' \
-        -e '/^\s*[\[\(].*[\]\)]\s*$/d' \
+        -e '/^[[:space:]]*[[(].*[])][[:space:]]*$/d' \
         -e '/^\s*♪.*♪\s*$/d' \
         -e '/^\s*#.*#\s*$/d' \
         -e '/[Ss]ubscene/Id' \
@@ -3897,17 +4105,19 @@ cmd_clean() {
         -e '/[Ss]ubtitle.*[Bb]y/Id' \
         -e '/[Rr]ipped.*[Bb]y/Id' \
         -e '/[Dd]ownloaded.*[Ff]rom/Id' \
-        -e '/www\..*\.(com|net|org)/Id' \
-        "$FILE_PATH" | \
+        -e '/www\..*\.(com|net|org)/Id' | \
     awk '
     # Remove empty SRT blocks (number + timestamp with no text)
     BEGIN { RS=""; ORS="\n\n" }
     {
         # Split block into lines
         n = split($0, lines, "\n")
-        # Check if block has text content (not just number + timestamp)
-        has_text = 0
+        # Check if block has text content (not just number + timestamp).
+        # Below the timestamp a bare number is text ("1984").
+        has_text = 0; after_ts = 0
         for (i = 1; i <= n; i++) {
+            if (after_ts && lines[i] !~ /^\s*$/) { has_text = 1; break }
+            if (lines[i] ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}/) { after_ts = 1; continue }
             if (lines[i] !~ /^[0-9]+$/ && lines[i] !~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}/ && lines[i] !~ /^\s*$/) {
                 has_text = 1
                 break
@@ -3927,6 +4137,7 @@ SYNC_SHIFT=""
 cmd_sync() {
     [[ -z "$FILE_PATH" ]] && die "Specify a file (e.g., subtool $COMMAND file.srt)"
     [[ -z "$SYNC_SHIFT" ]] && die "Specify --shift <ms> (e.g., +1500, -800)"
+    [[ "$SYNC_SHIFT" =~ ^[+-]?[0-9]+$ ]] || die "--shift takes milliseconds (e.g., +1500, -800), got: $SYNC_SHIFT"
     [[ ! -f "$FILE_PATH" ]] && die "File not found: $FILE_PATH"
 
     local base_name ext output
@@ -3937,7 +4148,10 @@ cmd_sync() {
     header "Sync: $(basename "$FILE_PATH") (${SYNC_SHIFT}ms)"
 
     cp "$FILE_PATH" "$output"
-    _shift_srt_inplace "$output" "$SYNC_SHIFT"
+    _shift_srt_inplace "$output" "$SYNC_SHIFT" || {
+        rm -f "$output"
+        die "No SRT or VTT timestamps found in: $FILE_PATH (for ASS, convert it to srt first)"
+    }
 
     echo "Shift applied: ${SYNC_SHIFT}ms" >&2
 
@@ -3952,14 +4166,21 @@ cmd_convert() {
     [[ -z "$CONVERT_FORMAT" ]] && die "Specify --to <format> (srt, vtt, ass)"
     [[ ! -f "$FILE_PATH" ]] && die "File not found: $FILE_PATH"
 
+    case "$CONVERT_FORMAT" in
+        srt|vtt|ass) ;;
+        *) die "Unknown format: $CONVERT_FORMAT (use srt, vtt or ass)" ;;
+    esac
+
     local base_name src_ext
     base_name=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
-    src_ext="${FILE_PATH##*.}"
+    src_ext=$(printf '%s' "${FILE_PATH##*.}" | tr '[:upper:]' '[:lower:]')
     local output="${OUTPUT_DIR}/${base_name}.${CONVERT_FORMAT}"
 
     header "Convert: ${src_ext} -> ${CONVERT_FORMAT}"
 
-    awk -v src="$src_ext" -v tgt="$CONVERT_FORMAT" -v outfile="$output" '
+    # Written aside, then moved: the output can be the input itself
+    local tmp_output="${output}.tmp.$$"
+    if ! awk -v src="$src_ext" -v tgt="$CONVERT_FORMAT" '
     function srt_ts_to_vtt(ts) { gsub(",", ".", ts); return ts }
     function srt_ts_to_ass(ts,    a, b) {
         split(ts, a, ":")
@@ -3981,24 +4202,26 @@ cmd_convert() {
     }
     function write_srt() {
         for (i = 1; i <= count; i++)
-            printf "%d\n%s --> %s\n%s\n\n", i, starts[i], ends[i], texts[i] > outfile
+            printf "%d\n%s --> %s\n%s\n\n", i, starts[i], ends[i], texts[i]
     }
     function write_vtt() {
-        printf "WEBVTT\n\n" > outfile
+        printf "WEBVTT\n\n"
         for (i = 1; i <= count; i++)
-            printf "%d\n%s --> %s\n%s\n\n", i, srt_ts_to_vtt(starts[i]), srt_ts_to_vtt(ends[i]), texts[i] > outfile
+            printf "%d\n%s --> %s\n%s\n\n", i, srt_ts_to_vtt(starts[i]), srt_ts_to_vtt(ends[i]), texts[i]
     }
     function write_ass() {
-        printf "[Script Info]\nTitle: Converted by subtool\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n" > outfile
-        printf "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n" > outfile
-        printf "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,40,1\n\n" > outfile
-        printf "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" > outfile
+        printf "[Script Info]\nTitle: Converted by subtool\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        printf "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        printf "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,40,1\n\n"
+        printf "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         for (i = 1; i <= count; i++) {
             t = texts[i]; gsub(/\n/, "\\N", t)
-            printf "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", srt_ts_to_ass(starts[i]), srt_ts_to_ass(ends[i]), t > outfile
+            printf "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", srt_ts_to_ass(starts[i]), srt_ts_to_ass(ends[i]), t
         }
     }
+    function full_ts(ts) { gsub(/\./, ",", ts); return ts ~ /:.*:/ ? ts : "00:" ts }
     BEGIN { count = 0; state = "init"; cur_start = ""; cur_end = ""; cur_text = "" }
+    { sub(/\r$/, "") }
 
     # Skip VTT header
     src == "vtt" && /^WEBVTT/ { next }
@@ -4037,10 +4260,12 @@ cmd_convert() {
         state = "index"
         next
     }
-    /[0-9]{2}:[0-9]{2}:[0-9]{2}[,\.][0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2}[,\.][0-9]{3}/ {
+    # VTT may leave the hours out, and adds cue settings after the end time
+    /[0-9]{2}:[0-9]{2}[,\.][0-9]{3} --> ([0-9]+:)?[0-9]{2}:[0-9]{2}[,\.][0-9]{3}/ {
+        flush_block()
         split($0, ts_parts, " --> ")
-        cur_start = ts_parts[1]; cur_end = ts_parts[2]
-        gsub(/\./, ",", cur_start); gsub(/\./, ",", cur_end)
+        sub(/^[[:space:]]+/, "", ts_parts[1]); sub(/[[:space:]].*/, "", ts_parts[2])
+        cur_start = full_ts(ts_parts[1]); cur_end = full_ts(ts_parts[2])
         state = "text"
         next
     }
@@ -4059,8 +4284,13 @@ cmd_convert() {
         else if (tgt == "vtt") write_vtt()
         else if (tgt == "ass") write_ass()
         printf "%d subtitles converted\n", count > "/dev/stderr"
+        exit !count
     }
-    ' "$FILE_PATH" 2>&1
+    ' "$FILE_PATH" > "$tmp_output"; then
+        rm -f "$tmp_output"
+        die "No subtitles found in: $FILE_PATH"
+    fi
+    mv -f "$tmp_output" "$output"
 
     log "Converted file: $output"
 }
@@ -4525,10 +4755,13 @@ cmd_text() {
 
     # Extract text lines only: skip indices, timestamps, and blank lines
     sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | awk '
-    /^[[:space:]]*[0-9]+[[:space:]]*$/ { next }
-    /^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> / { next }
+    # A bare number is an index only when a timestamp follows it
+    /^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> / { number = ""; next }
+    number != "" { print number; number = "" }
     /^[[:space:]]*$/ { next }
+    /^[[:space:]]*[0-9]+[[:space:]]*$/ { number = $0; next }
     { print }
+    END { if (number != "") print number }
     '
 }
 
@@ -4634,8 +4867,16 @@ cmd_fix() {
         echo "  Detected encoding: ${encoding} -> UTF-8" >&2
     fi
 
-    # Convert to UTF-8, normalize line endings, parse and fix
-    iconv -f "${encoding:-utf-8}" -t utf-8 "$FILE_PATH" 2>/dev/null | tr -d '\r' | \
+    # `file` gives no name to Windows-1252, the usual encoding of old subtitles
+    [[ "$encoding" == "unknown-8bit" ]] && encoding="cp1252"
+    local utf8="$CACHE_DIR/fix_$$.txt"
+    if ! iconv -f "${encoding:-utf-8}" -t utf-8 "$FILE_PATH" > "$utf8" 2>/dev/null; then
+        rm -f "$utf8"
+        die "Cannot convert to UTF-8 (detected encoding: ${encoding:-unknown}): $FILE_PATH"
+    fi
+
+    # Normalize line endings, parse and fix
+    if ! tr -d '\r' < "$utf8" | \
     awk '
     function ts2ms(ts,    a, b) {
         gsub(/\./, ",", ts)
@@ -4705,7 +4946,8 @@ cmd_fix() {
         for (i = 1; i < count; i++) {
             end_ms = ts2ms(ends[i])
             next_start_ms = ts2ms(starts[i+1])
-            if (end_ms > next_start_ms) {
+            # Two cues that start together are meant to show together
+            if (end_ms > next_start_ms && next_start_ms > ts2ms(starts[i])) {
                 ends[i] = ms2ts(next_start_ms - 1)
                 fixes++
             }
@@ -4718,8 +4960,13 @@ cmd_fix() {
             printf "%d\n%s --> %s\n%s\n\n", i, starts[i], ends[i], texts[i]
 
         printf "  %d subtitles, renumbered in UTF-8\n", count > "/dev/stderr"
+        exit !count
     }
-    ' > "$output"
+    ' > "$output"; then
+        rm -f "$utf8" "$output"
+        die "No SRT subtitles found in: $FILE_PATH"
+    fi
+    rm -f "$utf8"
 
     log "Repaired file: $output"
 }
@@ -4795,6 +5042,7 @@ cmd_extract() {
 
     local extracted=0
     for track in "${tracks[@]}"; do
+        [[ "$track" =~ ^[0-9]+$ && "$track" -lt "$count" ]] || die "No subtitle track $track (0-$((count-1)))"
         local lang codec ext
         lang="${detected_langs[$track]}"
         codec=$(echo "$streams" | jq -r ".streams[$track].codec_name // \"srt\"")
@@ -5519,7 +5767,7 @@ Learning language for mix top (implies \-\-mix)
 Resume batch from previous state (skip already-completed files)
 .TP
 \fB\-\-keep\-files\fR
-Keep intermediate subtitle files
+Keep the subtitle files auto creates (removed once embedded by default)
 .TP
 \fB\-\-auto\fR
 Automatically select most downloaded result
@@ -5602,8 +5850,24 @@ CONFIG_KEY=""
 CONFIG_VALUE=""
 
 # shellcheck disable=SC2034
+# 08 and 09 are plain numbers here, not (invalid) octal ones
+_number_arg() {
+    [[ "$2" =~ ^[0-9]+$ ]] || die "Option $1 takes a number, got: $2"
+    echo "$((10#$2))"
+}
+
+# A relative name that starts with "-", or holds a "=", would be read as an
+# option by basename and as an assignment by awk
+_file_arg() {
+    case "$1" in ""|/*|./*|../*) printf '%s' "$1" ;; *) printf './%s' "$1" ;; esac
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -[qliseopm]|--query|--lang|--imdb|--season|--episode|--output|--provider|--model|--sources|--from|--fallback-langs|--max-ep|--shift|--sync-shift|--to|--merge-with|--diff-with|--mix-with|--playlist|--sub|--track|--ref|--ref-stream|--transcribe-provider|--whisper-model|--chunk-size|--max-tokens|--claude-effort|--skip-steps|--max-parallel|--url)
+                [[ $# -ge 2 ]] || die "Option $1 needs a value" ;;
+        esac
         case "$1" in
             get|search|translate|transcribe|batch|scan|auto|info|clean|sync|autosync|convert|merge|mix|fix|extract|embed|strip|text|diff|providers|sources|check|manpage)
                 COMMAND="$1"; shift ;;
@@ -5625,8 +5889,8 @@ parse_args() {
             -q|--query)    SEARCH_QUERY="$2"; shift 2 ;;
             -l|--lang)     LANG_TARGET="$2"; shift 2 ;;
             -i|--imdb)     IMDB_ID="$2"; shift 2 ;;
-            -s|--season)   SEASON="$2"; shift 2 ;;
-            -e|--episode)  EPISODE="$2"; shift 2 ;;
+            -s|--season)   SEASON=$(_number_arg "$1" "$2") || exit 1; shift 2 ;;
+            -e|--episode)  EPISODE=$(_number_arg "$1" "$2") || exit 1; shift 2 ;;
             -o|--output)   OUTPUT_DIR="$2"; shift 2 ;;
             -p|--provider) AI_PROVIDER="$2"; shift 2 ;;
             -m|--model)    AI_MODEL="$2"; AI_MODEL_EXPLICIT=true; shift 2 ;;
@@ -5634,13 +5898,13 @@ parse_args() {
             --sources)     SOURCES="$2"; shift 2 ;;
             --from)        SRC_LANG="$2"; shift 2 ;;
             --fallback-langs) FALLBACK_LANGS="$2"; shift 2 ;;
-            --max-ep)      MAX_EPISODE="$2"; shift 2 ;;
+            --max-ep)      MAX_EPISODE=$(_number_arg "$1" "$2") || exit 1; shift 2 ;;
             --shift)       SYNC_SHIFT="$2"; shift 2 ;;
             --sync-shift)  AUTO_SYNC_SHIFT="$2"; shift 2 ;;
             --to)          CONVERT_FORMAT="$2"; shift 2 ;;
-            --merge-with)  MERGE_FILE="$2"; shift 2 ;;
-            --diff-with)   DIFF_FILE="$2"; shift 2 ;;
-            --mix-with)    MIX_FILE="$2"; shift 2 ;;
+            --merge-with)  MERGE_FILE=$(_file_arg "$2"); shift 2 ;;
+            --diff-with)   DIFF_FILE=$(_file_arg "$2"); shift 2 ;;
+            --mix-with)    MIX_FILE=$(_file_arg "$2"); shift 2 ;;
             --mix)
                 MIX_MODE=true
                 # --mix [lang] — optional language code (2-3 chars, not a flag)
@@ -5652,11 +5916,11 @@ parse_args() {
                 ;;
             --mix-translate) MIX_TRANSLATE=true; MIX_MODE=true; shift ;;
             --swap)        SWAP_MIX=true; shift ;;
-            --playlist)    PLAYLIST_FILE="$2"; shift 2 ;;
-            --sub)         EMBED_SUB="$2"; shift 2 ;;
+            --playlist)    PLAYLIST_FILE=$(_file_arg "$2"); shift 2 ;;
+            --sub)         EMBED_SUB=$(_file_arg "$2"); shift 2 ;;
             --track)       EXTRACT_TRACK="$2"; shift 2 ;;
             --all)         EXTRACT_ALL=true; shift ;;
-            --ref)         AUTOSYNC_REF="$2"; shift 2 ;;
+            --ref)         AUTOSYNC_REF=$(_file_arg "$2"); shift 2 ;;
             --ref-stream)  AUTOSYNC_REF_STREAM="$2"; shift 2 ;;
             --force-translate) FORCE_TRANSLATE=true; shift ;;
             --transcribe-provider) TRANSCRIBE_PROVIDER="$2"; shift 2 ;;
@@ -5687,9 +5951,9 @@ parse_args() {
                 # Positional argument: auto-detect file or directory
                 if [[ -n "$COMMAND" && -z "$FILE_PATH" && -z "$SCAN_DIR" ]]; then
                     if [[ -d "$1" ]]; then
-                        SCAN_DIR="$1"
+                        SCAN_DIR=$(_file_arg "$1")
                     else
-                        FILE_PATH="$1"
+                        FILE_PATH=$(_file_arg "$1")
                     fi
                     shift
                 else
@@ -5701,6 +5965,7 @@ parse_args() {
 }
 
 # ── Cleanup trap ──────────────────────────────────────────────────────────────
+PARTIAL_VIDEO=""  # the video being written, next to the real one
 cleanup() {
     # Kill child processes (background translation chunks, AI CLIs, etc.)
     pkill -P $$ 2>/dev/null || true
@@ -5709,13 +5974,11 @@ cleanup() {
     [[ -n "$pids" ]] && kill $pids 2>/dev/null || true
     wait 2>/dev/null || true
     # Remove temp files on exit
-    rm -f "$CACHE_DIR"/chunk_*.srt 2>/dev/null || true
-    rm -f "$CACHE_DIR"/text_chunk_$$_*.txt 2>/dev/null || true
-    rm -f "$CACHE_DIR"/translate_*.txt 2>/dev/null || true
-    rm -f "$CACHE_DIR"/claude_err_*.txt "$CACHE_DIR"/*.claude_err 2>/dev/null || true
-    rm -f "$CACHE_DIR"/*_$$.txt.codex_err "$CACHE_DIR"/*_$$_*.txt.codex_err 2>/dev/null || true
-    rm -f "$CACHE_DIR"/trans_chunk_$$_*.txt 2>/dev/null || true
-    rm -f "$CACHE_DIR"/trans_text_$$.txt "$CACHE_DIR"/trans_map_$$.txt 2>/dev/null || true
+    # (this run's only: another subtool may be translating right now)
+    rm -f "$CACHE_DIR"/*_$$.txt "$CACHE_DIR"/*_$$_*.txt 2>/dev/null || true
+    rm -f "$CACHE_DIR"/*_$$*.claude_err "$CACHE_DIR"/*_$$*.codex_err 2>/dev/null || true
+    [[ -n "$PARTIAL_VIDEO" ]] && rm -f "$PARTIAL_VIDEO"
+    return 0
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────

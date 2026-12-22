@@ -232,8 +232,8 @@ subtool manpage | man -l -
 | `--skip-steps <steps>` | Skip steps in `auto` (comma-separated: `download,translate,sync,mix,embed`) |
 | `--sync-shift <ms>` | Constant shift in ms applied after `ffsubsync` in `auto` mode (e.g. `-2000`). Persist via `AUTO_SYNC_SHIFT` config. |
 | `--max-parallel <n>` | Max parallel translation chunks (default: 3 LLM, 8 google) |
-| `--resume` | Resume batch from previous state (skip already-completed files) |
-| `--keep-files` | Keep intermediate subtitle files after `auto` |
+| `--resume` | Resume batch from previous state (skip files already completed in that language) |
+| `--keep-files` | Keep the subtitle files `auto` creates (by default they are removed once embedded; files that were already there are never removed) |
 | `--verbose` | Show debug output |
 | `--quiet` | Suppress informational messages |
 
@@ -251,10 +251,12 @@ subtool search -q "Inception" -l fr --json
 subtool get -q "Inception" -l fr --verbose
 ```
 
+`get`, `search`, `batch`, `scan` and `auto` exit with 1 when nothing was found, when a source could not be reached (said as such, never as "no subtitles"), or when one of the files failed. `search --json` prints `[]` and exits 0 when there is no match.
+
 ## Configuration
 
 ```bash
-subtool config                    # Show current config
+subtool config                    # Open the config in $EDITOR (nano or vim by default)
 subtool config set key value      # Set a config value
 subtool config get key            # Get a config value
 subtool providers                 # List AI providers and models
