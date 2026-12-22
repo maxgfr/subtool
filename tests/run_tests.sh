@@ -3982,6 +3982,15 @@ ok "--url: a web page is not saved as a subtitle" bash -c '[ "$1" -eq 1 ] && ! l
 rg_rules "example.invalid|200|$FIXTURES/basic.srt"
 rg_run get --url "https://example.invalid/sub" -l en -o out
 ok "--url: a subtitle is saved" bash -c '[ "$1" -eq 0 ] && ls "$2"/out/subtitle_url_* >/dev/null 2>&1' _ "$RG_RC" "$RG_W"
+# A whole film is well over what a pipe holds
+awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "%d\n%02d:%02d:%02d,000 --> %02d:%02d:%02d,900\nA line of dialogue, number %d\n\n", i, i/900, i/15%60, i*4%60, i/900, i/15%60, i*4%60, i }' > "$RG/film.srt"
+gzip -c "$RG/film.srt" > "$RG/film.gz"
+rm -rf "$RG_W/out"; rg_rules "example.invalid|200|$RG/film.srt"
+rg_run get --url "https://example.invalid/sub" -l en -o out
+ok "--url: a film-length subtitle is saved" bash -c '[ "$1" -eq 0 ] && cmp -s "$2"/out/subtitle_url_*.en.srt "$3"' _ "$RG_RC" "$RG_W" "$RG/film.srt"
+rm -rf "$RG_W/out"; rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.invalid/one.gz|200|$RG/film.gz"
+rg_run get -q Inception -l en --auto -o out
+ok "get: a film-length subtitle is saved" bash -c '[ "$1" -eq 0 ] && cmp -s "$2"/out/*.en.srt "$3"' _ "$RG_RC" "$RG_W" "$RG/film.srt"
 
 # ── Translation keeps every line on its timestamp ──
 printf '1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\n1984\n\n3\n00:00:03,000 --> 00:00:04,000\nBye\n\n4\n00:00:04,000 --> 00:00:05,000\nEnd\n' > "$RG_W/n.srt"

@@ -321,9 +321,11 @@ load_config() {
 
 # A server that has no subtitle often answers with a web page and "200 OK".
 # Accepts SRT/VTT arrows, ASS dialogue lines and MicroDVD frames, in any encoding.
+# awk reads to the end: leaving early would kill tr with SIGPIPE, which pipefail
+# turns into a failure on any file bigger than a pipe holds.
 _is_subtitle_file() {
     [[ -s "$1" ]] && LC_ALL=C tr -d '\000' < "$1" 2>/dev/null |
-        LC_ALL=C awk '/^[[:space:]]*<(!DOCTYPE|!doctype|html|HTML)/ { exit } /[0-9] *--> *[0-9]|^Dialogue:|^\{[0-9]+\}\{[0-9]+\}/ { ok = 1; exit } END { exit !ok }'
+        LC_ALL=C awk 'ok || page { next } /^[[:space:]]*<(!DOCTYPE|!doctype|html|HTML)/ { page = 1; next } /[0-9] *--> *[0-9]|^Dialogue:|^\{[0-9]+\}\{[0-9]+\}/ { ok = 1 } END { exit !ok }'
 }
 
 # Move a finished download into place, or drop it if it isn't a subtitle.
