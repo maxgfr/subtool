@@ -3992,6 +3992,19 @@ rm -rf "$RG_W/out"; rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.inv
 rg_run get -q Inception -l en --auto -o out
 ok "get: a film-length subtitle is saved" bash -c '[ "$1" -eq 0 ] && cmp -s "$2"/out/*.en.srt "$3"' _ "$RG_RC" "$RG_W" "$RG/film.srt"
 
+# ── Batch: the exit status ──
+rm -rf "$RG_W/out"
+rg_rules "episode-1/|200|$RG/one.json" "episode-2/|200|$RG/one.json" "rest.opensubtitles.org|200|$RG/none.json" "fake.invalid/one.gz|200|$RG/one.gz"
+rg_run batch -q Show -s 1 -l en --max-ep 5 -o out
+ok "batch: a complete season succeeds" [ "$RG_RC" -eq 0 ]
+rm -rf "$RG_W/out"
+rg_run batch -q Show -s 1 -l en --max-ep 5 -o out --force-translate
+ok "batch --force-translate: a complete season succeeds too" [ "$RG_RC" -eq 0 ]
+rm -rf "$RG_W/out"
+rg_rules "episode-1/|200|$RG/one.json" "episode-3/|200|$RG/one.json" "rest.opensubtitles.org|200|$RG/none.json" "fake.invalid/one.gz|200|$RG/one.gz"
+rg_run batch -q Show -s 1 -l en --max-ep 5 -o out --force-translate
+ok "batch --force-translate: a missing episode in the middle fails" bash -c '[ "$1" -eq 1 ] && grep -q "Failed: 1" <<< "$2"' _ "$RG_RC" "$RG_ERR"
+
 # ── Translation keeps every line on its timestamp ──
 printf '1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\n1984\n\n3\n00:00:03,000 --> 00:00:04,000\nBye\n\n4\n00:00:04,000 --> 00:00:05,000\nEnd\n' > "$RG_W/n.srt"
 rg_line() { awk -v ts="$2" 'index($0, ts) == 1 { getline; print; exit }' "$1"; }
@@ -4081,6 +4094,11 @@ if command -v ffmpeg &>/dev/null; then
     ok "auto: the same file name in two folders is done twice" [ -f "$RG_W/lib2/S1/E01.fr.srt" -a -f "$RG_W/lib2/S2/E01.fr.srt" ]
     rg_run auto lib2 -l es --no-transcribe --no-embed --resume
     ok "auto --resume: another language is another job" [ -f "$RG_W/lib2/S2/E01.es.srt" ]
+
+    mkdir -p "$RG_W/lib3"; cp "$RG/plain.mkv" "$RG_W/lib3/E01.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/lib3/E01.fr.srt"
+    rg_run auto lib3 -l fr --no-transcribe
+    rg_run auto lib3 -l fr --no-transcribe --resume
+    ok "auto --resume: the user's own subtitle is embedded once" [ "$(subs "$RG_W/lib3/E01.mkv"):$(ls "$RG_W/lib3")" = "fre :E01.fr.srt"$'\n'"E01.mkv" ]
 
     cp "$RG/plain.mkv" "$RG_W/two.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/two.en.srt"
     rg_run auto two.mkv -l fr,es --no-transcribe --strip-existing

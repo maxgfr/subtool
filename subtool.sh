@@ -2441,6 +2441,9 @@ cmd_batch() {
 
 
     local success=0 fail=0 translated=0
+    # Episodes found nowhere since the last one that was: a gap when another
+    # episode follows, the end of the season otherwise.
+    local missing=0
     local season_dir
     season_dir="${OUTPUT_DIR}/S$(printf '%02d' "$SEASON")"
     $DRY_RUN || mkdir -p "$season_dir"
@@ -2456,6 +2459,7 @@ cmd_batch() {
             warn "$ep_str: search failed, source unreachable (details: subtool search)"
             ((fail++)) || true
         elif [[ $search_rc -eq 0 ]]; then
+            fail=$((fail + missing)); missing=0
             # Take the first result automatically in batch
             local first
             first=$(echo "$results" | head -1)
@@ -2489,6 +2493,7 @@ cmd_batch() {
             done
 
             if $fallback_found; then
+                fail=$((fail + missing)); missing=0
                 local first
                 first=$(echo "$fallback_results" | head -1)
                 local safe_name
@@ -2511,7 +2516,7 @@ cmd_batch() {
                 fi
             else
                 warn "$ep_str: nothing found in any language"
-                ((fail++)) || true
+                ((missing++)) || true
             fi
         else
             # Episode not found = probable end of season
@@ -2526,6 +2531,7 @@ cmd_batch() {
         progress "$ep" "$max_ep" "Batch"
     done
 
+    [[ $((success + translated)) -gt 0 ]] || fail=$((fail + missing))
     header "Result"
     log "Downloaded: $success | Translated: $translated | Failed: $fail"
     log "Directory: $season_dir"
@@ -2836,7 +2842,8 @@ cmd_auto() {
                 $DRY_RUN || { _auto_embed_with_mix "$video_file" "$target_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" && \
                     _auto_cleanup "$target_srt"; \
                     [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"; \
-                    [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"; }
+                    [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"; \
+                    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"; }
             fi
             ((skip++)) || true
             continue
