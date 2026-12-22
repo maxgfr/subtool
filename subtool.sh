@@ -119,6 +119,35 @@ _multi_lang_dispatch() {
 # URL encode (pure bash via jq)
 urlencode() { jq -sRr @uri <<< "$1" | sed 's/%0A$//'; }
 
+# Hides the value of every configured API key in a text about to be shown
+_redact() {
+    local text="$1" name
+    for name in ZAI_API_KEY OPENAI_API_KEY OPENAI_WHISPER_API_KEY ANTHROPIC_API_KEY MISTRAL_API_KEY GEMINI_API_KEY; do
+        [[ -n "${!name:-}" ]] && text="${text//"${!name}"/***}"
+    done
+    printf '%s\n' "$text"
+}
+
+# curl with a header that holds a key. Any process can read the arguments of
+# another one: the header goes through standard input.
+# Usage: _curl_secret "Authorization: Bearer $KEY" <curl arguments...>
+_curl_secret() {
+    local header="$1"; shift
+    header=$(printf '%s' "$header" | tr -d '\r\n' | sed 's/[\\"]/\\&/g')
+    printf 'header = "%s"\n' "$header" | curl -K - "$@"
+}
+
+# Why a request failed, without the answer itself: a service may repeat the key
+# it was given. Keeps curl's own message and the error code, a plain word.
+_api_error() {
+    local output="$1" code
+    # The answer may end without a newline: curl's message then follows on its last line
+    sed -n 's/.*\(curl: ([0-9]*) .*\)/\1/p' <<< "$output"
+    code=$(sed 's/curl: ([0-9]*) .*//' <<< "$output" | jq -r '.error? | objects | (.code, .status, .type) | strings | select(test("^[A-Za-z_]{1,40}$"))' 2>/dev/null | head -1) || true
+    [[ -n "$code" ]] && echo "error code: $code"
+    return 0
+}
+
 # Retry wrapper for API calls (handles 429 / transient errors)
 # Usage: api_retry curl -sSf "https://..." (-S: without it curl keeps the status to itself)
 api_retry() {
@@ -135,7 +164,7 @@ api_retry() {
             ((attempt++)) || true
         else
             # stdout is the answer the caller parses: the reason goes to stderr
-            printf '%s\n' "${output:0:600}" >&2
+            _redact "$(_api_error "$output")" >&2
             return $rc
         fi
     done
@@ -1135,8 +1164,8 @@ translate_with_claude_code() {
     rm -f "$tmp_input"
 
     if [[ $exit_code -ne 0 ]]; then
-        [[ -s "$claude_err" ]] && warn "$(head -5 "$claude_err")"
-        [[ -s "$output" ]] && warn "$(head -3 "$output")"
+        [[ -s "$claude_err" ]] && warn "$(_redact "$(head -5 "$claude_err")")"
+        [[ -s "$output" ]] && warn "$(_redact "$(head -3 "$output")")"
         : > "$output"
         rm -f "$claude_err"
         err "Claude Code translation failed (exit code $exit_code)"
@@ -1144,7 +1173,7 @@ translate_with_claude_code() {
     fi
     if [[ ! -s "$output" ]]; then
         if [[ -s "$claude_err" ]]; then
-            warn "Claude stderr: $(head -5 "$claude_err")"
+            warn "Claude stderr: $(_redact "$(head -5 "$claude_err")")"
         fi
         rm -f "$claude_err"
         err "Claude Code produced empty output"
@@ -1178,14 +1207,14 @@ translate_with_codex() {
         codex "${codex_args[@]}" - > "$output" 2>"$codex_err" || exit_code=$?
 
     if [[ $exit_code -ne 0 ]]; then
-        [[ -s "$codex_err" ]] && warn "$(head -5 "$codex_err")"
-        [[ -s "$output" ]] && warn "$(head -3 "$output")"
+        [[ -s "$codex_err" ]] && warn "$(_redact "$(head -5 "$codex_err")")"
+        [[ -s "$output" ]] && warn "$(_redact "$(head -3 "$output")")"
         rm -f "$output" "$codex_err"
         err "Codex translation failed (exit code $exit_code)"
         return 1
     fi
     if [[ ! -s "$output" ]]; then
-        [[ -s "$codex_err" ]] && warn "Codex stderr: $(head -5 "$codex_err")"
+        [[ -s "$codex_err" ]] && warn "Codex stderr: $(_redact "$(head -5 "$codex_err")")"
         rm -f "$codex_err"
         err "Codex produced empty output"
         return 1
@@ -1214,8 +1243,7 @@ translate_with_zai_codeplan() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.z.ai/api/coding/paas/v4/chat/completions" \
-        -H "Authorization: Bearer $ZAI_API_KEY" \
+    resp=$(api_retry _curl_secret "Authorization: Bearer $ZAI_API_KEY" -sS --fail-with-body --connect-timeout 15 "https://api.z.ai/api/coding/paas/v4/chat/completions" \
         -H "Content-Type: application/json" \
         -d "{
             \"model\": \"$model\",
@@ -1253,8 +1281,7 @@ translate_with_openai() {
     escaped_content=$(printf '%s\n\n%s' "$prompt" "$(cat "$input")" | jq -sR .)
 
     local resp
-    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.openai.com/v1/chat/completions" \
-        -H "Authorization: Bearer $OPENAI_API_KEY" \
+    resp=$(api_retry _curl_secret "Authorization: Bearer $OPENAI_API_KEY" -sS --fail-with-body --connect-timeout 15 "https://api.openai.com/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d "{
             \"model\": \"$model\",
@@ -1284,8 +1311,7 @@ translate_with_claude() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.anthropic.com/v1/messages" \
-        -H "x-api-key: $ANTHROPIC_API_KEY" \
+    resp=$(api_retry _curl_secret "x-api-key: $ANTHROPIC_API_KEY" -sS --fail-with-body --connect-timeout 15 "https://api.anthropic.com/v1/messages" \
         -H "anthropic-version: 2023-06-01" \
         -H "Content-Type: application/json" \
         -d "{
@@ -1315,8 +1341,7 @@ translate_with_mistral() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://api.mistral.ai/v1/chat/completions" \
-        -H "Authorization: Bearer $MISTRAL_API_KEY" \
+    resp=$(api_retry _curl_secret "Authorization: Bearer $MISTRAL_API_KEY" -sS --fail-with-body --connect-timeout 15 "https://api.mistral.ai/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d "{
             \"model\": \"$model\",
@@ -1346,7 +1371,7 @@ translate_with_gemini() {
     prompt=$(_translate_prompt "$src_lang" "$target_lang")
 
     local resp
-    resp=$(api_retry curl -sS --fail-with-body --connect-timeout 15 "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$GEMINI_API_KEY" \
+    resp=$(api_retry _curl_secret "x-goog-api-key: $GEMINI_API_KEY" -sS --fail-with-body --connect-timeout 15 "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent" \
         -H "Content-Type: application/json" \
         -d "{
             \"contents\": [{
@@ -1479,14 +1504,13 @@ transcribe_with_openai_api() {
 
     info "Transcribing via OpenAI API..."
     local curl_args=(-sS --fail-with-body --connect-timeout 15 "https://api.openai.com/v1/audio/transcriptions"
-        -H "Authorization: Bearer $api_key"
         -F "file=@${audio}"
         -F "model=whisper-1"
         -F "response_format=srt")
     [[ -n "$lang" ]] && curl_args+=(-F "language=${lang}")
 
     local resp
-    if resp=$(api_retry curl "${curl_args[@]}"); then
+    if resp=$(api_retry _curl_secret "Authorization: Bearer $api_key" "${curl_args[@]}"); then
         echo "$resp" > "$output"
         return 0
     fi
@@ -1937,6 +1961,7 @@ cmd_config() {
         escaped="${escaped//\$/\\\$}"
         escaped="${escaped//\`/\\\`}"
         local tmp_config="${CONFIG_FILE}.$$" line found=false
+        (umask 077; : > "$tmp_config")  # it holds the API keys too
         while IFS= read -r line || [[ -n "$line" ]]; do
             if [[ "$line" == "$key="* ]]; then
                 $found || printf '%s="%s"\n' "$key" "$escaped"
@@ -1979,7 +2004,7 @@ cmd_config() {
     else
         info "Config file: $CONFIG_FILE"
         printf "\n"
-        cat "$CONFIG_FILE"
+        sed -E 's/^([A-Za-z0-9_]*_KEY=).*[^"].*$/\1"***"/' "$CONFIG_FILE"
     fi
 }
 
@@ -2044,7 +2069,7 @@ cmd_check() {
     for key_name in ZAI_API_KEY OPENAI_API_KEY OPENAI_WHISPER_API_KEY ANTHROPIC_API_KEY MISTRAL_API_KEY GEMINI_API_KEY; do
         local val="${!key_name:-}"
         if [[ -n "$val" ]]; then
-            printf "  ${GREEN}OK${NC}  %-25s %s...%s\n" "$key_name" "${val:0:4}" "${val: -4}"
+            printf "  ${GREEN}OK${NC}  %-25s set\n" "$key_name"
         else
             printf "  ${YELLOW}N/A${NC}  %s\n" "$key_name"
         fi

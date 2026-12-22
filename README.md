@@ -266,7 +266,7 @@ subtool check                     # Diagnostic: deps, config
 
 subtool works out of the box — no API keys needed for downloading or translating subtitles. The default translation provider is Google Translate via `translate-shell`.
 
-Configuration is stored in `~/.config/subtool/config`:
+Configuration is stored in `~/.config/subtool/config` (API keys are sent to `curl` on its standard input, never as arguments, and are not shown in error messages):
 
 ```
 # Default language (so you don't need -l every time)
