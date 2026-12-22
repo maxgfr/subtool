@@ -1754,7 +1754,7 @@ ${BOLD}OPTIONS${NC}
     --url <url>               Download a subtitle from an opensubtitles.org URL
     --embed                   Embed subtitles in video (auto: active by default)
     --no-embed                Disable automatic embedding
-    --force-embed             Force embed even if subtitles already present (adds new track)
+    --force-embed             Force embed even if subtitles already present (auto replaces only its own track)
     --strip-existing          Strip all existing subtitle tracks before embedding new ones
     --force-translate         Force translation even if subtitles found
     --transcribe-provider <p> Transcription provider (whisper|openai-api)
@@ -2745,6 +2745,8 @@ cmd_auto() {
 
     # Batch resume: track completed files in directory/playlist mode
     local batch_state=""
+    local embedding=false
+    $do_embed && [[ "$_skip" != *",embed,"* ]] && embedding=true
     if [[ "$mode" == "dir" ]]; then
         batch_state="${SCAN_DIR}/.subtool_batch_state"
         if $NO_RESUME && [[ -f "$batch_state" ]]; then
@@ -2803,6 +2805,7 @@ cmd_auto() {
             [[ -f "$own_file" ]] && AUTO_OWN_FILES+=("$own_file")
         done
         _LAST_EMBED_OK=true
+        SHIFT_NOTES=$'\n'
 
         # Batch resume: skip already-completed files. The same file name can
         # exist in another folder, and each language is a job of its own.
@@ -2816,15 +2819,19 @@ cmd_auto() {
         # Already has target language subtitle? (skip only if non-empty)
         if [[ -s "$target_srt" ]]; then
             local mix_file="" mix_embed_title="" mix_source_srt="" mix_source_lang=""
-            # Sync target first
-            if [[ "$_skip" != *",sync,"* ]]; then
-                $DRY_RUN || _auto_sync "$video_file" "$target_srt" "$target"
+            # That file is left as it is: only the embedded copy is synced
+            local work_srt="$target_srt"
+            if $DRY_RUN; then
+                :
+            elif $embedding || $MIX_MODE; then
+                work_srt=$(_work_copy "$target_srt")
+                _auto_align "$video_file" "$work_srt" "$target"
             else
-                $DRY_RUN || _apply_sync_shift_only "$target_srt"
+                info "Kept as it is: $(basename "$target_srt") (to resync it: subtool autosync, subtool sync)"
             fi
             if $MIX_MODE && [[ "$_skip" != *",mix,"* ]] && ! $DRY_RUN; then
                 local mix_info=""
-                mix_info=$(_auto_mix "$video_file" "$target_srt" "$target") && {
+                mix_info=$(_auto_mix "$video_file" "$work_srt" "$target") && {
                     local _ml="${mix_info%%|*}"
                     local _rest="${mix_info#*|}"
                     mix_file="${_rest%%|*}"
@@ -2838,9 +2845,8 @@ cmd_auto() {
                     fi
                 }
             fi
-            if $do_embed && [[ "$_skip" != *",embed,"* ]]; then
-                $DRY_RUN || { _auto_embed_with_mix "$video_file" "$target_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" && \
-                    _auto_cleanup "$target_srt"; \
+            if $embedding; then
+                $DRY_RUN || { _auto_embed_with_mix "$video_file" "$work_srt" "$target" "$mix_file" "$mix_embed_title" "$mix_source_srt" "$mix_source_lang" || true; \
                     [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"; \
                     [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"; \
                     [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"; }
@@ -2861,8 +2867,20 @@ cmd_auto() {
 
         # ── Step 0: Try extracting embedded subtitle in target language ──
         if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
-            local embedded_idx
-            if embedded_idx=$(_find_subtitle_stream_index "$video_file" "$target"); then
+            local embedded_idx embedded_shift="" own_track
+            if own_track=$(_find_own_stream "$video_file" "$target" "$(_lang_title "$target")"); then
+                embedded_idx="${own_track%% *}"
+                embedded_shift="${own_track#* }"
+                # An earlier run did it, with the same shift: nothing left to do
+                if $embedding && ! $KEEP_FILES && ! $MIX_MODE && ! $STRIP_EXISTING &&
+                    [[ -z "$AUTO_SYNC_SHIFT" || "$(_shift_ms "$AUTO_SYNC_SHIFT")" == "$embedded_shift" ]]; then
+                    info "Already embedded by an earlier run: $(basename "$video_file")"
+                    [[ -n "$batch_state" ]] && ! $DRY_RUN && echo "$batch_key" >> "$batch_state"
+                    ((skip++)) || true
+                    continue
+                fi
+            fi
+            if [[ -n "$own_track" ]] || embedded_idx=$(_find_subtitle_stream_index "$video_file" "$target"); then
                 if $DRY_RUN; then
                     info "Would extract embedded subtitle ($target, stream $embedded_idx)"
                     ((success++)) || true
@@ -2874,11 +2892,8 @@ cmd_auto() {
                     local mix_file="" mix_embed_title="" mix_source_srt="" mix_source_lang=""
                     local mix_existing_srt="" mix_existing_lang=""
                     # Sync target first
-                    if [[ "$_skip" != *",sync,"* ]]; then
-                        _auto_sync "$video_file" "$target_srt" "$target"
-                    else
-                        _apply_sync_shift_only "$target_srt"
-                    fi
+                    [[ -n "$embedded_shift" ]] && _note_shift "$target_srt" "$embedded_shift"
+                    _auto_align "$video_file" "$target_srt" "$target"
                     if $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
                         # Extract a second subtitle stream in another language for mixing
                         if [[ -n "$MIX_LANG" ]]; then
@@ -2900,7 +2915,8 @@ cmd_auto() {
                                 _s_idx=$(echo "$_s_idx" | tr -d '[:space:]')
                                 _s_lang=$(echo "$_s_lang" | tr -d '[:space:]')
                                 [[ "$_s_idx" == "$embedded_idx" ]] && continue
-                                [[ -z "$_s_lang" || "$_s_lang" == "und" ]] && continue
+                                # "mul" is the mix an earlier run embedded
+                                [[ -z "$_s_lang" || "$_s_lang" == "und" || "$_s_lang" == "mul" ]] && continue
                                 local _s_lang2
                                 _s_lang2=$(_iso639_2_to_lang "$_s_lang")
                                 [[ "$_s_lang2" == "$target" ]] && continue
@@ -2937,7 +2953,7 @@ cmd_auto() {
                     fi
                     # Clean up extracted mix source if it differs from mix_source_srt (e.g. _auto_mix used download instead)
                     [[ -n "$mix_existing_srt" && -f "$mix_existing_srt" ]] && _auto_cleanup "$mix_existing_srt"
-                    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+                    _auto_done "$batch_state" "$batch_key"
                     continue
                 fi
             fi
@@ -3024,7 +3040,7 @@ cmd_auto() {
                             [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                             [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"
                         fi
-                        [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+                        _auto_done "$batch_state" "$batch_key"
                         continue
                     fi
                 fi
@@ -3143,7 +3159,7 @@ cmd_auto() {
                             [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                             [[ -n "$mix_source_srt" ]] && _auto_cleanup "$mix_source_srt"
                         fi
-                        [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+                        _auto_done "$batch_state" "$batch_key"
                         continue
                     else
                         # Transcribed in different language — pass to translation step
@@ -3181,11 +3197,8 @@ cmd_auto() {
                 _normalize_srt_for_mix "$target_srt" || true
                 # ── Step 4a: Also sync existing_srt so both drop the same blocks ──
                 if $MIX_MODE; then
-                    if [[ "$_skip" != *",sync,"* ]]; then
-                        _auto_sync "$video_file" "$existing_srt" "$existing_lang"
-                    else
-                        _apply_sync_shift_only "$existing_srt"
-                    fi
+                    existing_srt=$(_work_copy "$existing_srt")
+                    _auto_align "$video_file" "$existing_srt" "$existing_lang"
                 fi
                 $MIX_MODE && _normalize_srt_for_mix "$existing_srt" || true
                 # ── Step 4b: Mix using SYNCED target_srt timestamps ──
@@ -3233,7 +3246,7 @@ cmd_auto() {
                         _auto_cleanup "$target_srt" "$existing_srt"
                     [[ -n "$mix_file" ]] && _auto_cleanup "$mix_file"
                 fi
-                [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+                _auto_done "$batch_state" "$batch_key"
                 continue
             else
                 warn "Translation failed: $base_name"
@@ -3273,6 +3286,90 @@ _auto_cleanup() {
             debug "Cleanup: removed $(basename "$f")" || true
         fi
     done
+}
+
+# A copy to work on when the file belongs to the user, the file itself otherwise.
+_work_copy() {
+    local file="$1" own_file
+    for own_file in ${AUTO_OWN_FILES[@]+"${AUTO_OWN_FILES[@]}"}; do
+        [[ "$file" == "$own_file" ]] || continue
+        local dir="$CACHE_DIR/auto_$$"
+        if mkdir -p "$dir" && cp "$file" "$dir/"; then
+            echo "$dir/$(basename "$file")"
+            return 0
+        fi
+    done
+    echo "$file"
+}
+
+# ── The constant shift is applied once ──
+# A track embedded by auto says which shift it holds, in its handler name: the one
+# tag that both MKV and MP4 keep. Example: "French [subtool -2000]".
+# A subtitle file can't say it, so shifted files are listed in SHIFTED_LIST, by
+# checksum: "<cksum> <size> <ms>".
+SHIFTED_LIST="$CONFIG_DIR/shifted"
+SHIFT_NOTES=$'\n'   # this run's: "<ms> <file>" lines, newest first
+
+# "+0500" -> 500, "" -> 0
+_shift_ms() {
+    local ms="${1:-0}" sign=""
+    case "$ms" in -*) sign="-" ;; esac
+    ms="${ms#[-+]}"; ms="${ms%%.*}"
+    [[ "$ms" =~ ^[0-9]+$ ]] || ms=0
+    ms=$((10#$ms))
+    [[ "$ms" -eq 0 ]] && sign=""
+    echo "$sign$ms"
+}
+
+_note_shift() {
+    local file="$1" ms line
+    ms=$(_shift_ms "$2")
+    SHIFT_NOTES=$'\n'"$ms $file$SHIFT_NOTES"
+    [[ "$ms" != "0" && -f "$file" ]] || return 0
+    line="$(cksum < "$file") $ms"
+    grep -qFx -- "$line" "$SHIFTED_LIST" 2>/dev/null || echo "$line" >> "$SHIFTED_LIST"
+}
+
+# Prints the shift a file already holds, or fails when it was never aligned by auto.
+_shift_of() {
+    local file="$1" ms name sum
+    while read -r ms name; do
+        [[ "$name" == "$file" ]] && { echo "$ms"; return 0; }
+    done <<< "$SHIFT_NOTES"
+    [[ -f "$SHIFTED_LIST" && -f "$file" ]] || return 1
+    sum=$(cksum < "$file")
+    ms=$(awk -v sum="$sum" '$1 " " $2 == sum { ms = $3 } END { print ms }' "$SHIFTED_LIST")
+    [[ -n "$ms" ]] && echo "$ms"
+}
+
+# Sync a subtitle with the video, then shift it. One that auto aligned before only
+# gets what is missing to reach the shift asked for now, if any was.
+_auto_align() {
+    local video="$1" sub="$2" lang="$3" held want
+    if held=$(_shift_of "$sub"); then
+        want="$held"
+        [[ -n "$AUTO_SYNC_SHIFT" ]] && want=$(_shift_ms "$AUTO_SYNC_SHIFT")
+        if [[ "$want" != "$held" ]] && _shift_srt_inplace "$sub" "$((want - held))"; then
+            log "Sync: shift changed from ${held}ms to ${want}ms"
+            held="$want"
+        fi
+        _note_shift "$sub" "$held"
+    elif [[ ",${SKIP_STEPS:-}," != *",sync,"* ]]; then
+        _auto_sync "$video" "$sub" "$lang"
+    else
+        _apply_sync_shift_only "$sub"
+    fi
+}
+
+# End of a video: remember it for --resume, and what the files left behind hold
+# (the mix step may have rewritten them since they were shifted).
+_auto_done() {
+    local batch_state="$1" batch_key="$2" ms name
+    while read -r ms name; do
+        [[ -n "$name" && -f "$name" ]] && _note_shift "$name" "$ms"
+    done <<< "$SHIFT_NOTES"
+    [[ -n "$batch_state" ]] && $_LAST_EMBED_OK && echo "$batch_key" >> "$batch_state"
+    return 0
 }
 
 # Helper for auto-mix: find source subtitle + mix with target
@@ -3315,7 +3412,7 @@ _auto_mix() {
     # Priority 2: if --mix <lang> specified, look for that specific language
     if [[ -n "$MIX_LANG" && ( -z "$mix_source" || "$mix_lang" != "$MIX_LANG" ) ]]; then
         local want_srt="${dir_name}/${name_no_ext}.${MIX_LANG}.srt"
-        if [[ -f "$want_srt" && "$want_srt" != "$target_srt" ]]; then
+        if [[ -f "$want_srt" && "$MIX_LANG" != "$target" ]]; then
             mix_source="$want_srt"
             mix_lang="$MIX_LANG"
         fi
@@ -3394,6 +3491,8 @@ _auto_mix() {
         debug "Mix: no source subtitle found (need a subtitle in another language)" || true
         return 1
     fi
+
+    mix_source=$(_work_copy "$mix_source")
 
     # Sync mix_source against target_srt (subtitle-to-subtitle) for block alignment.
     # When sync succeeds, both files share the same timeline (including any
@@ -3474,17 +3573,35 @@ _iso639_2_to_lang() {
     esac
 }
 
+# jq: what a subtitle stream says of the run that embedded it, {t: title, s: shift},
+# or nothing for a track that auto did not add.
+_OWN_TRACK_JQ='((.tags.handler_name // .tags.HANDLER_NAME // "") | capture("^(?<t>.*) \\[subtool (?<s>-?[0-9]+)\\]$"))'
+
+# Helper: find the track an earlier auto run embedded, by language and title
+# Prints "<global stream index> <shift in ms>"
+_find_own_stream() {
+    local video="$1" lang="$2" title="$3" found
+    found=$(ffprobe -v quiet -print_format json -show_streams -select_streams s "$video" 2>/dev/null |
+        jq -r --arg l "$(_lang_to_iso639_2 "$lang")" --arg t "$title" \
+            "[.streams[] | select(.tags.language == \$l) | . as \$s | $_OWN_TRACK_JQ | select(.t == \$t) | \"\(\$s.index) \(.s)\"] | last // empty" 2>/dev/null) || return 1
+    [[ -n "$found" ]] && echo "$found"
+}
+
 # Helper: find the global stream index of an embedded subtitle matching a language
 # Returns the global stream index (e.g., "4") for use with ffmpeg -map 0:N
+# With "foreign", tracks embedded by auto are left out.
 _find_subtitle_stream_index() {
-    local video="$1" lang="$2"
+    local video="$1" lang="$2" own=""
     [[ -z "$lang" ]] && return 1
     command -v ffprobe &>/dev/null || return 1
     local lang3
     lang3=$(_lang_to_iso639_2 "$lang")
+    [[ "${3:-}" == "foreign" ]] && own=$(ffprobe -v quiet -print_format json -show_streams -select_streams s "$video" 2>/dev/null |
+        jq -r ".streams[] | .index as \$i | $_OWN_TRACK_JQ | \$i" 2>/dev/null)
 
     while IFS=',' read -r idx stream_lang; do
         idx=$(echo "$idx" | tr -d '[:space:]')
+        [[ $'\n'"$own"$'\n' == *$'\n'"$idx"$'\n'* ]] && continue
         stream_lang=$(echo "$stream_lang" | tr -d '[:space:]')
         if [[ "$stream_lang" == "$lang" || "$stream_lang" == "$lang3" ]]; then
             echo "$idx"
@@ -3501,7 +3618,7 @@ _extract_ref_subtitle() {
     local video="$1" lang="$2"
     command -v ffmpeg &>/dev/null || return 1
     local stream_idx
-    stream_idx=$(_find_subtitle_stream_index "$video" "$lang") || return 1
+    stream_idx=$(_find_subtitle_stream_index "$video" "$lang" "${3:-}") || return 1
 
     local ref_tmp="${CACHE_DIR}/sync_ref_${lang}_$$.srt"
     if ffmpeg -v error -i "$video" -map "0:${stream_idx}" -c:s srt "$ref_tmp" -y 2>/dev/null; then
@@ -3596,11 +3713,12 @@ _auto_sync() {
     # Find best sync reference for target language:
     # 1. Extract embedded subtitle in same language (fast, accurate subtitle-to-subtitle sync)
     # 2. Fall back to matching audio track via --reference-stream (slower VAD-based sync)
+    #    (not the one auto added: it already holds the shift)
     local sync_ref="$video"
     local ref_stream_args=()
     local ref_tmp=""
     if [[ -n "$lang" ]]; then
-        if ref_tmp=$(_extract_ref_subtitle "$video" "$lang"); then
+        if ref_tmp=$(_extract_ref_subtitle "$video" "$lang" foreign); then
             sync_ref="$ref_tmp"
             info "Sync: using extracted embedded subtitle ($lang)"
         else
@@ -3661,6 +3779,7 @@ _auto_sync() {
         esac
         if ! $_is_sub_ref && _shift_srt_inplace "$sub" "$AUTO_SYNC_SHIFT"; then
             log "Sync: applied constant shift ${AUTO_SYNC_SHIFT}ms"
+            _note_shift "$sub" "$AUTO_SYNC_SHIFT"
         fi
     fi
     # Clean up extracted reference subtitle
@@ -3684,6 +3803,7 @@ _apply_sync_shift_only() {
     [[ -f "$sub" ]] || return 1
     if _shift_srt_inplace "$sub" "$AUTO_SYNC_SHIFT"; then
         log "Sync skipped — applied constant shift ${AUTO_SYNC_SHIFT}ms: $(basename "$sub")"
+        _note_shift "$sub" "$AUTO_SYNC_SHIFT"
     fi
 }
 
@@ -3887,13 +4007,26 @@ _auto_embed() {
     local lang_iso
     lang_iso=$(_lang_to_iso639_2 "$lang")
 
+    # The same track from an earlier run is replaced
+    local sidx dropped=" " new_idx="$sub_count"
+    local map_args=(-map 0)
+    for sidx in $(echo "$streams_json" | jq -r --arg l "$lang_iso" --arg t "$lang_title" \
+        ".streams | to_entries[] | .key as \$k | .value | select(.tags.language == \$l) | $_OWN_TRACK_JQ | select(.t == \$t) | \$k" 2>/dev/null); do
+        map_args+=(-map "-0:s:$sidx")
+        dropped+="$sidx "
+        new_idx=$((new_idx - 1))
+    done
+    [[ "$new_idx" -lt "$sub_count" ]] && info "Replacing the $lang_title track of an earlier run"
+
     # Build ffmpeg command with proper metadata for ALL subtitle streams
     local ffmpeg_cmd=(ffmpeg -v quiet -i "$video" -i "$sub"
-        -map 0 -map 1:0 -c copy -c:s:"$sub_count" "$sub_codec")
+        "${map_args[@]}" -map 1:0 -c copy -c:s:"$new_idx" "$sub_codec")
 
     # Preserve/fix metadata for existing subtitle streams (prevents "piste 1/2" labels)
-    local sidx
+    local out_idx=-1
     for ((sidx=0; sidx<sub_count; sidx++)); do
+        [[ "$dropped" == *" $sidx "* ]] && continue
+        out_idx=$((out_idx + 1))
         local s_lang s_title s_lang_iso
         s_lang=$(echo "$streams_json" | jq -r ".streams[$sidx].tags.language // \"und\"")
         s_title=$(echo "$streams_json" | jq -r ".streams[$sidx].tags.title // \"\"")
@@ -3903,20 +4036,21 @@ _auto_embed() {
         fi
         [[ -z "$s_title" ]] && s_title=$(_lang_title "$s_lang")
         s_lang_iso=$(_lang_to_iso639_2 "$s_lang")
-        ffmpeg_cmd+=(-metadata:s:s:"$sidx" language="$s_lang_iso" -metadata:s:s:"$sidx" title="$s_title")
+        ffmpeg_cmd+=(-metadata:s:s:"$out_idx" language="$s_lang_iso" -metadata:s:s:"$out_idx" title="$s_title")
         if [[ "$make_default" == "true" ]]; then
             # Old forced/default tracks can override the language requested by
             # auto. Preserve unrelated flags, such as hearing_impaired.
-            ffmpeg_cmd+=(-disposition:s:"$sidx" -default-forced)
+            ffmpeg_cmd+=(-disposition:s:"$out_idx" -default-forced)
         fi
     done
 
     # Set metadata for the new subtitle stream
-    ffmpeg_cmd+=(-metadata:s:s:"$sub_count" language="$lang_iso" -metadata:s:s:"$sub_count" title="$lang_title")
+    ffmpeg_cmd+=(-metadata:s:s:"$new_idx" language="$lang_iso" -metadata:s:s:"$new_idx" title="$lang_title"
+        -metadata:s:s:"$new_idx" handler_name="$lang_title [subtool $TRACK_SHIFT]")
     if [[ "$make_default" == "true" ]]; then
-        ffmpeg_cmd+=(-disposition:s:"$sub_count" default)
+        ffmpeg_cmd+=(-disposition:s:"$new_idx" default)
     else
-        ffmpeg_cmd+=(-disposition:s:"$sub_count" 0)
+        ffmpeg_cmd+=(-disposition:s:"$new_idx" 0)
     fi
     ffmpeg_cmd+=("$tmp_video" -y)
 
@@ -3939,6 +4073,10 @@ _auto_embed_with_mix() {
     local video="$1" target_srt="$2" target_lang="$3"
     local mix_srt="${4:-}" mix_title="${5:-}"
     local source_srt="${6:-}" source_lang="${7:-}"
+
+    # The mix and its source are aligned on the target: they hold its shift too
+    local TRACK_SHIFT
+    TRACK_SHIFT=$(_shift_of "$target_srt") || TRACK_SHIFT=0
 
     # Embed target subtitle first (handles --strip-existing)
     _auto_embed "$video" "$target_srt" "$target_lang" "" || {
@@ -5731,7 +5869,7 @@ Enable subtitle embedding
 Disable automatic embedding
 .TP
 \fB\-\-force\-embed\fR
-Force embed even if subtitles already present (adds new track)
+Force embed even if subtitles already present (auto replaces only its own track)
 .TP
 \fB\-\-strip\-existing\fR
 Strip all existing subtitle tracks before embedding new ones
@@ -5987,6 +6125,7 @@ cleanup() {
     rm -f "$CACHE_DIR"/*_$$.txt "$CACHE_DIR"/*_$$_*.txt 2>/dev/null || true
     rm -f "$CACHE_DIR"/*_$$*.claude_err "$CACHE_DIR"/*_$$*.codex_err 2>/dev/null || true
     [[ -n "$PARTIAL_VIDEO" ]] && rm -f "$PARTIAL_VIDEO"
+    rm -rf "$CACHE_DIR/auto_$$"
     return 0
 }
 

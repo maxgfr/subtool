@@ -310,6 +310,10 @@ subtool auto ~/Movies/MyShow -l fr
 The shift is applied *after* `ffsubsync`, so you keep VAD-based correction when
 it works and add the constant correction ffsubsync couldn't detect.
 
+Running `auto` again is safe: it replaces the track it embedded before instead of
+adding another, applies a shift once (a new value replaces the old one, `0` undoes
+it), and never changes a subtitle file that was already there.
+
 ## Smart Query Parsing
 
 subtool auto-detects the type of query:

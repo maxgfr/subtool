@@ -52,9 +52,9 @@ grep -q 'Reopen.*player' "$TEST_DIR/auto.log"
 ffmpeg -v error -i "$TEST_DIR/movie.mkv" -map 0:s:1 "$TEST_DIR/extracted.srt"
 cmp "$TEST_DIR/german.srt" "$TEST_DIR/extracted.srt"
 
-# Re-running auto must move the default to the newly added target track.
+# Re-running auto replaces the target track, which stays the default one.
 "$SUBTOOL" auto "$TEST_DIR/movie.mkv" -l de --skip-steps sync --keep-files > "$TEST_DIR/repeat.log" 2>&1
-check_tracks "$TEST_DIR/movie.mkv" ger 3
+check_tracks "$TEST_DIR/movie.mkv" ger 2
 ffprobe -v error -select_streams s -show_streams -of json "$TEST_DIR/movie.mkv" |
     jq -e '.streams[-1].disposition.default == 1' > /dev/null
 

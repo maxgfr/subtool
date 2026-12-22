@@ -4080,10 +4080,73 @@ if command -v ffmpeg &>/dev/null; then
     if [[ -x /bin/bash ]]; then
         RG_SAVED="$SUBSYNC"; printf '#!/bin/bash\nexec /bin/bash "%s" "$@"\n' "$RG_SAVED" > "$RG/stock"; chmod +x "$RG/stock"
         cp "$FIXTURES/basic.srt" "$RG_W/a.en.srt"
-        SUBSYNC="$RG/stock"; rg_run auto a.mkv -l fr --no-transcribe --no-embed; SUBSYNC="$RG_SAVED"
+        cp "$RG/plain.mkv" "$RG_W/b.mkv"; cp "$FIXTURES/basic.srt" "$RG_W/b.en.srt"
+        SUBSYNC="$RG/stock"; rg_run auto b.mkv -l fr --no-transcribe --no-embed; SUBSYNC="$RG_SAVED"
         ok "auto: sync works with /bin/bash" bash -c '! grep -q "unbound variable" <<< "$1"' _ "$RG_ERR"
         rm -f "$RG_W/a.fr.srt"
     fi
+
+    # ── auto again: nothing is added, nor shifted, twice ──
+    # tracks <video> — "<language>@<start of its first cue>" for each subtitle
+    tracks() {
+        local n=0 l
+        for l in $(subs "$1"); do
+            printf '%s@%s ' "$l" "$(ffmpeg -v quiet -i "$1" -map "0:s:$n" -f srt - </dev/null | awk '/-->/ && !t { t = $1 } END { print t }')"
+            n=$((n + 1))
+        done
+    }
+    cue1() { awk '/-->/ && !t { t = $1 } END { print t }' "$1"; }   # basic.srt starts at 1 s
+    AGAIN="$RG_W/again"; mkdir -p "$AGAIN"
+    for ext in mkv mp4; do
+        ffmpeg -v quiet -i "$RG/plain.mkv" -c copy "$AGAIN/own.$ext" -y </dev/null
+        cp "$FIXTURES/basic.srt" "$AGAIN/own.fr.srt"
+        for i in 1 2 3; do rg_run auto "again/own.$ext" -l fr --no-transcribe --skip-steps sync --sync-shift +2000; done
+        ok "auto again ($ext): one track, shifted once" [ "$RG_RC:$(tracks "$AGAIN/own.$ext")" = "0:fre@00:00:03,000 " ]
+        ok "auto again ($ext): the user's subtitle is untouched" cmp -s "$AGAIN/own.fr.srt" "$FIXTURES/basic.srt"
+    done
+    rg_run auto again/own.mkv -l fr --no-transcribe --no-embed --skip-steps sync --sync-shift 2000
+    ok "auto --no-embed: the user's subtitle is untouched" cmp -s "$AGAIN/own.fr.srt" "$FIXTURES/basic.srt"
+
+    # A subtitle auto downloads is removed once embedded: the track is all that is left
+    cp "$RG/plain.mkv" "$AGAIN/Got.mkv"
+    rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.invalid/one.gz|200|$RG/one.gz"
+    for i in 1 2; do rg_run auto again/Got.mkv -l fr --no-transcribe --skip-steps sync --sync-shift 2000; done
+    ok "auto again: a downloaded subtitle is embedded and shifted once" [ "$RG_RC:$(tracks "$AGAIN/Got.mkv")" = "0:fre@00:00:03,000 " ]
+    rg_run auto again/Got.mkv -l fr --no-transcribe
+    ok "auto again: without a shift, the one applied stays" [ "$(tracks "$AGAIN/Got.mkv")" = "fre@00:00:03,000 " ]
+    rg_run auto again/Got.mkv -l fr --no-transcribe --sync-shift -500
+    ok "auto again: another shift replaces the first" [ "$RG_RC:$(tracks "$AGAIN/Got.mkv")" = "0:fre@00:00:00,500 " ]
+    rg_run auto again/Got.mkv -l fr --no-transcribe --sync-shift 0
+    ok "auto again: a shift of 0 undoes it" [ "$(tracks "$AGAIN/Got.mkv")" = "fre@00:00:01,000 " ]
+
+    # The file auto leaves behind is already shifted
+    cp "$RG/plain.mkv" "$AGAIN/Kept.mkv"
+    rg_run auto again/Kept.mkv -l fr --no-transcribe --skip-steps sync --sync-shift 2000 --no-embed
+    for i in 1 2; do rg_run auto again/Kept.mkv -l fr --no-transcribe --skip-steps sync --sync-shift 2000 --keep-files; done
+    ok "auto again: a subtitle it left behind isn't shifted twice" [ "$(cue1 "$AGAIN/Kept.fr.srt") $(tracks "$AGAIN/Kept.mkv")" = "00:00:03,000 fre@00:00:03,000 " ]
+    rg_rules "rest.opensubtitles.org|200|$RG/none.json"
+
+    # Tracks that came with the video are the user's, whatever their language and title
+    sed 's/00:00:01,000/00:00:01,500/' "$FIXTURES/basic.srt" > "$AGAIN/came.srt"
+    ffmpeg -v quiet -i "$RG/plain.mkv" -i "$AGAIN/came.srt" -map 0 -map 1:0 -c copy -c:s srt -metadata:s:s:0 language=fre -metadata:s:s:0 title=French "$AGAIN/nat.mkv" -y </dev/null
+    cp "$FIXTURES/basic.srt" "$AGAIN/nat.fr.srt"
+    for i in 1 2; do rg_run auto again/nat.mkv -l fr --no-transcribe --skip-steps sync; done
+    ok "auto again: a track that came with the video is kept" [ "$(tracks "$AGAIN/nat.mkv")" = "fre@00:00:01,500 fre@00:00:01,000 " ]
+
+    # With a working ffsubsync, the shifted track must not be the reference
+    cp "$RG_BIN/ffsubsync" "$RG/ffsubsync.fails"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" >> "%s"\ncp "$3" "$5"\n' "$RG/refs" > "$RG_BIN/ffsubsync"
+    : > "$RG/refs"; cp "$RG/plain.mkv" "$AGAIN/syn.mkv"; cp "$FIXTURES/basic.srt" "$AGAIN/syn.fr.srt"
+    for i in 1 2; do rg_run auto again/syn.mkv -l fr --no-transcribe --sync-shift 2000; done
+    ok "auto again: synced with the video, not with its own track" [ "$(sort -u "$RG/refs") $(tracks "$AGAIN/syn.mkv")" = "./again/syn.mkv fre@00:00:03,000 " ]
+
+    # Bilingual: three tracks, and still three
+    cp "$RG/plain.mkv" "$AGAIN/mix.mkv"; cp "$FIXTURES/basic.srt" "$AGAIN/mix.fr.srt"; cp "$FIXTURES/basic.srt" "$AGAIN/mix.en.srt"
+    for i in 1 2; do rg_run auto again/mix.mkv -l fr --mix en --no-transcribe --sync-shift 2000; done
+    ok "auto --mix again: the same three tracks" [ "$RG_RC:$(subs "$AGAIN/mix.mkv")" = "0:fre eng mul " ]
+    ok "auto --mix again: the user's subtitles are untouched" bash -c 'cmp -s "$1/mix.fr.srt" "$2" && cmp -s "$1/mix.en.srt" "$2"' _ "$AGAIN" "$FIXTURES/basic.srt"
+    cp "$RG/ffsubsync.fails" "$RG_BIN/ffsubsync"
+    ok "auto: no working copy is left behind" [ -z "$(ls "$RG/cache/subtool" | grep '^auto_' || true)" ]
 
     rg_run extract a.mkv --track 9
     ok "extract: a track that doesn't exist is named" has "$RG_ERR" "No subtitle track 9"
