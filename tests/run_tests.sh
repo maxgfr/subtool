@@ -4203,6 +4203,13 @@ ok "config get: without the trailing comment" [ "$RG_OUT" = "google" ]
 ok "config: readable by its owner only" [ "$(ls -l "$RG/config/subtool/config" | cut -c1-10)" = "-rw-------" ]
 rg_run config set OPENAI_API_KEY ""
 
+# ── Formatting tags: turned into ASS overrides, left out of plain text ──
+printf '1\n00:00:01,000 --> 00:00:02,000\n<i>Hi</i> <font color="red">you</font>\n\n2\n00:00:03,000 --> 00:00:04,000\n<b>a < b</b>\n' > "$RG_W/tags.srt"
+rg_run convert tags.srt --to ass
+ok "convert to ass: italics and bold become ASS overrides" bash -c 'grep -qF ",,{\i1}Hi{\i0} you" "$1" && grep -qF ",,{\b1}a < b{\b0}" "$1"' _ "$RG_W/tags.ass"
+rg_run text tags.srt
+ok "text: no formatting tag" [ "$RG_OUT" = $'Hi you\na < b' ]
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

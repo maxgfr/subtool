@@ -12,7 +12,7 @@ All-in-one CLI for subtitle management: download, translate, transcribe, convert
 - **Transcription** — generate subtitles from video audio via Whisper (local) or OpenAI API
 - **Smart parsing** — auto-detects movies, episodes, seasons, ranges, IMDb IDs
 - **Format conversion** between SRT, VTT, and ASS
-- **Language learning mix** — dual-language subtitles (learning language bold, native in grey italic)
+- **Language learning mix** — dual-language subtitles (learning language on top, native language below in italic)
 - **Subtitle tools**: info, clean, sync, fix, merge, mix, extract, embed, text, diff
 - **Auto-sync** with video using [ffsubsync](https://github.com/smacke/ffsubsync)
 - **Folder scan** — auto-download subtitles for all video files in a directory

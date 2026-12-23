@@ -4528,13 +4528,21 @@ cmd_convert() {
         for (i = 1; i <= count; i++)
             printf "%d\n%s --> %s\n%s\n\n", i, srt_ts_to_vtt(starts[i]), srt_ts_to_vtt(ends[i]), texts[i]
     }
+    # ASS shows HTML tags as text: its own overrides carry the style instead
+    function ass_tags(t) {
+        gsub(/<[iI]>/, "{\\i1}", t); gsub(/<\/[iI]>/, "{\\i0}", t)
+        gsub(/<[bB]>/, "{\\b1}", t); gsub(/<\/[bB]>/, "{\\b0}", t)
+        gsub(/<[uU]>/, "{\\u1}", t); gsub(/<\/[uU]>/, "{\\u0}", t)
+        gsub(/<\/?[a-zA-Z][^>]*>/, "", t)
+        return t
+    }
     function write_ass() {
         printf "[Script Info]\nTitle: Converted by subtool\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
         printf "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         printf "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,40,1\n\n"
         printf "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         for (i = 1; i <= count; i++) {
-            t = texts[i]; gsub(/\n/, "\\N", t)
+            t = ass_tags(texts[i]); gsub(/\n/, "\\N", t)
             printf "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", srt_ts_to_ass(starts[i]), srt_ts_to_ass(ends[i]), t
         }
     }
@@ -5087,6 +5095,7 @@ cmd_text() {
     # A bare number is an index only when a timestamp follows it
     /^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> / { number = ""; next }
     number != "" { print number; number = "" }
+    { gsub(/<\/?[a-zA-Z][^>]*>/, "") }
     /^[[:space:]]*$/ { next }
     /^[[:space:]]*[0-9]+[[:space:]]*$/ { number = $0; next }
     { print }
