@@ -4639,6 +4639,10 @@ cmd_merge() {
     ext="${FILE_PATH##*.}"
     output="${OUTPUT_DIR}/${base_name}.dual.${ext}"
 
+    if [[ "$output" -ef "$FILE_PATH" || "$output" -ef "$MERGE_FILE" ]]; then
+        die "The merge would replace $output, one of its two sources: rename it, or use -o <dir>"
+    fi
+
     header "Bilingual merge"
     info "Primary: $(basename "$FILE_PATH")"
     info "Secondary: $(basename "$MERGE_FILE")"

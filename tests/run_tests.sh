@@ -4253,6 +4253,11 @@ for f in v.fr.vtt v.es.srt; do
     ok "merge with $f: refused, the previous file is kept" [ "$RG_RC:$(cat "$RG_W/v.de.dual.srt")" = "1:kept" ]
 done
 
+# ── Merge: the result has the name of a source ──
+cp "$FIXTURES/basic.srt" "$RG_W/x.srt"; cp "$FIXTURES/basic_fr.srt" "$RG_W/x.dual.srt"
+rg_run merge x.srt --merge-with x.dual.srt
+ok "merge: a source is never replaced" bash -c '[ "$1" -eq 1 ] && cmp -s "$2" "$3"' _ "$RG_RC" "$FIXTURES/basic_fr.srt" "$RG_W/x.dual.srt"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
