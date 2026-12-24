@@ -4258,6 +4258,21 @@ cp "$FIXTURES/basic.srt" "$RG_W/x.srt"; cp "$FIXTURES/basic_fr.srt" "$RG_W/x.dua
 rg_run merge x.srt --merge-with x.dual.srt
 ok "merge: a source is never replaced" bash -c '[ "$1" -eq 1 ] && cmp -s "$2" "$3"' _ "$RG_RC" "$FIXTURES/basic_fr.srt" "$RG_W/x.dual.srt"
 
+# ── Translate: a line that comes back blank ──
+cat > "$RG/blank_trans" <<'FAKE'
+#!/usr/bin/env bash
+file="" prev=""
+for a in "$@"; do [[ "$prev" == "-i" ]] && file="$a"; prev="$a"; done
+[[ -n "$file" ]] && sed -e 's/^/T:/' -e 's/^T:Two$//' "$file"
+exit 0
+FAKE
+chmod +x "$RG/blank_trans"; mv "$RG_BIN/trans" "$RG/trans"; cp "$RG/blank_trans" "$RG_BIN/trans"
+printf '1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\nThree\n\n' > "$RG_W/blank.srt"
+rg_run translate blank.srt --from en -l fr
+ok "translate: a line that comes back blank stays in the original language" [ "$(sed -n 5,8p "$RG_W/blank.fr.srt" | tr '\n' '|')" = "2|00:00:03,000 --> 00:00:04,000|Two|T:Three|" ]
+ok "translate: and it is said" has "$RG_ERR" "1 of 3 lines not translated"
+mv "$RG/trans" "$RG_BIN/trans"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

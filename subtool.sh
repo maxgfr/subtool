@@ -1133,7 +1133,7 @@ translate_with_google() {
         # Map each input line to its translation (or keep original if missing)
         for ((j=0; j<${#orig_lines[@]}; j++)); do
             if [[ $map_idx -lt ${#orig_line_nums[@]} ]]; then
-                if [[ $j -lt ${#trans_lines[@]} ]]; then
+                if [[ $j -lt ${#trans_lines[@]} && -n "${trans_lines[$j]//[[:space:]]/}" ]]; then
                     replacements[${orig_line_nums[$map_idx]}]="${trans_lines[$j]}"
                 else
                     replacements[${orig_line_nums[$map_idx]}]="${orig_lines[$j]}"
