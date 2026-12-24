@@ -4632,6 +4632,7 @@ cmd_merge() {
     [[ -z "$MERGE_FILE" ]] && die "Specify --merge-with <secondary_file.srt>"
     [[ ! -f "$FILE_PATH" ]] && die "File not found: $FILE_PATH"
     [[ ! -f "$MERGE_FILE" ]] && die "File not found: $MERGE_FILE"
+    _need_srt "$FILE_PATH" "$MERGE_FILE"
 
     local base_name ext output
     base_name=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
@@ -4725,6 +4726,15 @@ cmd_merge() {
     rm -f "$tmp_pri" "$tmp_sec"
 
     log "Bilingual file: $output"
+}
+
+# Stops when a file has no SRT cue: nothing could be merged or mixed from it.
+_need_srt() {
+    local file
+    for file in "$@"; do
+        grep -qE '[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}' "$file" ||
+            die "No SRT subtitles in: $file (convert it first: $SCRIPT_NAME convert <file> --to srt)"
+    done
 }
 
 # ── Shared: mix two SRT files into one bilingual ─────────────────────────────
@@ -4951,6 +4961,7 @@ cmd_mix() {
     [[ -z "$MIX_FILE" && -z "$LANG_TARGET" ]] && die "Specify --mix-with <file.srt> or -l <lang> to translate + mix"
     [[ ! -f "$FILE_PATH" ]] && die "File not found: $FILE_PATH"
     [[ -n "$MIX_FILE" && ! -f "$MIX_FILE" ]] && die "File not found: $MIX_FILE"
+    _need_srt "$FILE_PATH" ${MIX_FILE:+"$MIX_FILE"}
 
     local primary="$FILE_PATH"
     local secondary="$MIX_FILE"

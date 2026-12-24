@@ -4240,6 +4240,19 @@ printf '[Events]\nDialogue: Marked=0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Hello
 rg_run convert old.ssa --to srt
 ok "convert from ssa: times, text and hard space" bash -c 'grep -qx "00:00:01,000 --> 00:00:02,500" "$1" && grep -qx "Hello, you" "$1" && grep -qx there "$1"' _ "$RG_W/old.srt"
 
+# ── Mix, merge: a file without SRT subtitles ──
+printf '1\n00:00:01,000 --> 00:00:02,000\nHallo\n\n' > "$RG_W/v.de.srt"
+printf 'WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nBonjour\n' > "$RG_W/v.fr.vtt"
+: > "$RG_W/v.es.srt"
+printf 'kept\n' > "$RG_W/v.mix.srt"; cp "$RG_W/v.mix.srt" "$RG_W/v.de.dual.srt"
+for f in v.fr.vtt v.es.srt; do
+    rg_run mix v.de.srt --mix-with "$f"
+    ok "mix with $f: refused, the previous mix is kept" [ "$RG_RC:$(cat "$RG_W/v.mix.srt")" = "1:kept" ]
+    ok "mix with $f: says which file" has "$RG_ERR" "No SRT subtitles in: .*$f"
+    rg_run merge v.de.srt --merge-with "$f"
+    ok "merge with $f: refused, the previous file is kept" [ "$RG_RC:$(cat "$RG_W/v.de.dual.srt")" = "1:kept" ]
+done
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
