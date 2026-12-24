@@ -4334,11 +4334,11 @@ cmd_info() {
     line_count=$(wc -l < "$FILE_PATH" | tr -d ' ')
     sub_count=$(sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | grep -cE '^[0-9]+$' 2>/dev/null || true)
 
-    # First and last timestamp (format: HH:MM:SS,mmm --> HH:MM:SS,mmm)
-    local first_ts last_ts
-    first_ts=$(grep -m1 -oE '[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}' "$FILE_PATH" 2>/dev/null | head -1)
+    # First and last timestamp (HH:MM:SS,mmm --> HH:MM:SS,mmm, or VTT's); none in an ASS
+    local first_ts last_ts ts_re='([0-9]+:)?[0-9]{2}:[0-9]{2}[,.][0-9]{3}'
+    first_ts=$(grep -m1 -oE "$ts_re --> $ts_re" "$FILE_PATH" 2>/dev/null | head -1 || true)
     local first_start="${first_ts%% -->*}"
-    last_ts=$(grep -oE '[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}' "$FILE_PATH" 2>/dev/null | tail -1)
+    last_ts=$(grep -oE "$ts_re --> $ts_re" "$FILE_PATH" 2>/dev/null | tail -1 || true)
     local last_end="${last_ts##*--> }"
 
     # Language detection

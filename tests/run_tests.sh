@@ -4222,6 +4222,14 @@ printf '1\n00:00:01,000 --> 00:00:02,000\n| gauche | droite\n\n' > "$RG_W/pipe.f
 rg_run mix pipe.en.srt --mix-with pipe.fr.srt
 ok "mix: the text after a | is kept, on both sides" bash -c 'grep -qxF "left | right" "$1" && grep -qxF "<i>| gauche | droite</i>" "$1"' _ "$RG_W/pipe.mix.srt"
 
+# ── Info: VTT and ASS files too ──
+printf 'WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.500\nHello\n' > "$RG_W/i.vtt"
+rg_run info i.vtt
+ok "info: a VTT file, with its first and last timestamps" bash -c '[ "$1" -eq 0 ] && grep -qE "Start.*00:00:01.000" <<< "$2" && grep -qE "End.*00:00:02.500" <<< "$2"' _ "$RG_RC" "$RG_OUT$RG_ERR"
+printf '[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n' > "$RG_W/i.ass"
+rg_run info i.ass
+ok "info: an ASS file, without timestamps" bash -c '[ "$1" -eq 0 ] && grep -qE "Start.*N/A" <<< "$2"' _ "$RG_RC" "$RG_OUT$RG_ERR"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
