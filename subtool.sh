@@ -4411,7 +4411,7 @@ cmd_clean() {
     # Clean via sed pipeline (CRLF first: awk would see no blank line, so one single block)
     sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | sed -E \
         -e 's/<[^>]+>//g' \
-        -e '/^[[:space:]]*[[(].*[])][[:space:]]*$/d' \
+        -e '/^([[:space:]]*(\[[^]]*\]|\([^)]*\)))+[[:space:]]*$/d' \
         -e '/^\s*♪.*♪\s*$/d' \
         -e '/^\s*#.*#\s*$/d' \
         -e '/[Ss]ubscene/Id' \

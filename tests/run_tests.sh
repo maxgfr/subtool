@@ -4210,6 +4210,12 @@ ok "convert to ass: italics and bold become ASS overrides" bash -c 'grep -qF ",,
 rg_run text tags.srt
 ok "text: no formatting tag" [ "$RG_OUT" = $'Hi you\na < b' ]
 
+# ── Clean: a line goes when it holds tags only ──
+printf '1\n00:00:01,000 --> 00:00:02,000\n(laughs) I missed you (sobs)\n\n2\n00:00:03,000 --> 00:00:04,000\n[DOOR SLAMS] (sighs)\n[music]\nWait.\n\n' > "$RG_W/tagged.srt"
+rg_run clean tagged.srt
+ok "clean: the words between two tags are kept" grep -qF 'I missed you' "$RG_W/tagged.clean.srt"
+ok "clean: a line of tags alone is removed" bash -c '! grep -qE "SLAMS|music" "$1" && grep -qx "Wait." "$1"' _ "$RG_W/tagged.clean.srt"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
