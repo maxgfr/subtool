@@ -1604,7 +1604,10 @@ translate_subtitle() {
 
     # Google provider handles its own SRT parsing + batching
     if [[ "$provider" == "google" ]]; then
-        _translate_dispatch "$input" "$output" "$src_lang" "$target_lang" "$provider"
+        _translate_dispatch "$input" "$output" "$src_lang" "$target_lang" "$provider" || {
+            err "Translation failed"
+            return 1
+        }
     else
         # LLM providers: extract text only (never send timestamps to LLM)
         local structure_file="$CACHE_DIR/translate_structure_$$.txt"

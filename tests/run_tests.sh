@@ -4273,6 +4273,14 @@ ok "translate: a line that comes back blank stays in the original language" [ "$
 ok "translate: and it is said" has "$RG_ERR" "1 of 3 lines not translated"
 mv "$RG/trans" "$RG_BIN/trans"
 
+# ── Translate: a failure next to an earlier translation ──
+cp "$FIXTURES/basic.srt" "$RG_W/again.srt"; printf 'kept\n' > "$RG_W/again.fr.srt"; cp "$RG_W/again.fr.srt" "$RG_W/again.de.srt"
+export FAKE_TRANS_FAIL=1
+rg_run translate again.srt --from en -l fr,de
+ok "translate: a failure isn't hidden by an earlier translation" bash -c '[ "$1" -eq 1 ] && ! grep -q "Translation completed" <<< "$2"' _ "$RG_RC" "$RG_ERR"
+unset FAKE_TRANS_FAIL
+ok "translate: the earlier translation is kept" [ "$(cat "$RG_W/again.fr.srt")" = kept ]
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
