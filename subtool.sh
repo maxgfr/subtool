@@ -1726,8 +1726,8 @@ translate_subtitle() {
 translate_local_file() {
     local input="$1" src_lang="$2" target_lang="$3" provider="$4"
 
-    # Auto-detect source language if not specified
-    if [[ -z "$src_lang" ]]; then
+    # Auto-detect source language if not specified (a dry run sends nothing out)
+    if [[ -z "$src_lang" ]] && ! $DRY_RUN; then
         local sample
         sample=$(grep -vE '^[0-9]+$|^$|^[0-9]{2}:' "$input" | head -20 | tr '\n' ' ' || true)
         src_lang=$(detect_lang "$sample")
@@ -4985,7 +4985,7 @@ cmd_mix() {
                 src_lang="$fname_lang"
             fi
         fi
-        if [[ -z "$src_lang" ]]; then
+        if [[ -z "$src_lang" ]] && ! $DRY_RUN; then
             local sample
             sample=$(grep -vE '^[0-9]+$|^$|^[0-9]{2}:' "$FILE_PATH" | head -20 | tr '\n' ' ' || true)
             src_lang=$(detect_lang "$sample")
@@ -4999,7 +4999,7 @@ cmd_mix() {
         bname=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
         local translated_srt="${OUTPUT_DIR}/${bname}.${LANG_TARGET}.srt"
         if _dry_run "$translated_srt"; then
-            _dry_run "${OUTPUT_DIR}/${bname%".$src_lang"}.mix.srt"
+            _dry_run "${OUTPUT_DIR}/${bname%"${src_lang:+.$src_lang}"}.mix.srt"
             return 0
         fi
         translate_subtitle "$FILE_PATH" "$translated_srt" "$src_lang" "$LANG_TARGET" "$AI_PROVIDER"
@@ -5017,13 +5017,13 @@ cmd_mix() {
     [[ ${#lang2} -gt 3 ]] && lang2=""
 
     # Fallback: detect from content
-    if [[ -z "$lang1" ]]; then
+    if [[ -z "$lang1" ]] && ! $DRY_RUN; then
         local sample1
         sample1=$(grep -vE '^[0-9]+$|^$|^[0-9]{2}:' "$primary" | head -20 | tr '\n' ' ' || true)
         lang1=$(detect_lang "$sample1")
         [[ -z "$lang1" ]] && lang1="top"
     fi
-    if [[ -z "$lang2" ]]; then
+    if [[ -z "$lang2" ]] && ! $DRY_RUN; then
         local sample2
         sample2=$(grep -vE '^[0-9]+$|^$|^[0-9]{2}:' "$secondary" | head -20 | tr '\n' ' ' || true)
         lang2=$(detect_lang "$sample2")

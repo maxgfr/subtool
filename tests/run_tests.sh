@@ -4281,6 +4281,19 @@ ok "translate: a failure isn't hidden by an earlier translation" bash -c '[ "$1"
 unset FAKE_TRANS_FAIL
 ok "translate: the earlier translation is kept" [ "$(cat "$RG_W/again.fr.srt")" = kept ]
 
+# ── Dry run: the subtitle goes nowhere ──
+printf '#!/usr/bin/env bash\necho "$*" >> "%s"\n' "$RG/sent" > "$RG/spy"
+chmod +x "$RG/spy"; mv "$RG_BIN/trans" "$RG/trans"; cp "$RG/spy" "$RG_BIN/trans"
+cp "$FIXTURES/basic.srt" "$RG_W/draft.srt"; cp "$FIXTURES/basic_fr.srt" "$RG_W/draft2.srt"
+rg_run translate draft.srt -l fr --dry-run
+ok "translate --dry-run: says what it would write" has "$RG_ERR" "Would write: .*draft.fr.srt"
+rg_run mix draft.srt -l fr --dry-run
+ok "mix -l --dry-run: says both files" bash -c 'grep -q "draft.fr.srt" <<< "$1" && grep -q "draft.mix.srt" <<< "$1"' _ "$RG_ERR"
+rg_run mix draft.srt --mix-with draft2.srt --dry-run
+ok "mix --dry-run: says what it would write" has "$RG_ERR" "Would write: .*draft.mix.srt"
+ok "--dry-run: nothing was sent to translate-shell" [ ! -e "$RG/sent" ]
+mv "$RG/trans" "$RG_BIN/trans"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
