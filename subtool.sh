@@ -3258,7 +3258,20 @@ cmd_auto() {
                 $MIX_MODE && _normalize_srt_for_mix "$existing_srt" || true
                 # ── Step 4b: Mix using SYNCED target_srt timestamps ──
                 local mix_file="" mix_embed_title=""
-                if $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
+                if $MIX_MODE && [[ "$_skip" != *",mix,"* && -n "$MIX_LANG" && "$MIX_LANG" != "$existing_lang" ]]; then
+                    # Translated from another language than the one to mix with
+                    _auto_cleanup "$existing_srt"
+                    existing_srt=""
+                    local mix_info="" _mix_title_lang
+                    if mix_info=$(_auto_mix "$video_file" "$target_srt" "$target"); then
+                        { read -r existing_lang; IFS= read -r mix_file; IFS= read -r existing_srt; } <<< "$mix_info"
+                        _mix_title_lang=$(_lang_title "$existing_lang")
+                        mix_embed_title="Mix $(_lang_title "$target")-$_mix_title_lang"
+                        [[ "$SWAP_MIX" == "true" ]] && mix_embed_title="Mix $_mix_title_lang-$(_lang_title "$target")"
+                    else
+                        _auto_incomplete "$base_name: the bilingual subtitle could not be made"
+                    fi
+                elif $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
                     local src_lang="${existing_lang:-}"
                     # Default: target lang on top (normal), source/learning lang on bottom (italic).
                     local do_swap=false

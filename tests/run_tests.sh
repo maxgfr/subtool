@@ -4304,6 +4304,21 @@ if command -v ffmpeg &>/dev/null && command -v jq &>/dev/null; then
     ok "auto --mix: a | in the name, the mix is embedded" bash -c '[ "$1" -eq 0 ] && grep -q "<i>Willkommen" <<< "$(ffmpeg -v error -i "$2" -map 0:s:2 -f srt - </dev/null)"' _ "$RG_RC" "$RG_W/bar/Film.srt|Cut.mkv"
 fi
 
+# ── auto --mix de, translated from English: the mix is with German ──
+if command -v ffmpeg &>/dev/null && command -v jq &>/dev/null; then
+    mkdir -p "$RG_W/asked"; ffmpeg -v error -f lavfi -i color=black:s=64x64:d=20 -c:v libx264 -preset ultrafast "$RG_W/asked/Clip.mkv" -y </dev/null
+    printf '1\n00:00:01,000 --> 00:00:03,000\nHello\n\n' > "$RG_W/asked/Clip.en.srt"
+    cp "$RG_W/asked/Clip.en.srt" "$RG/clip.en.srt"
+    printf '1\n00:00:01,000 --> 00:00:03,000\nHallo\n\n' > "$RG_W/asked/Clip.de.srt"
+    rg_run auto asked/Clip.mkv -l fr --from en --mix de --no-embed --skip-steps sync --no-transcribe
+    ok "auto --mix de: the German subtitle next to the video is used" bash -c '[ "$1" -eq 0 ] && grep -q "<i>Hallo</i>" "$2"' _ "$RG_RC" "$RG_W/asked/Clip.mix.srt"
+    rm -f "$RG_W"/asked/Clip.{de,fr,mix}.srt
+    rg_run auto asked/Clip.mkv -l fr --mix de --no-embed --skip-steps sync --no-transcribe
+    ok "auto --mix de: without one, the French is translated into German" bash -c '[ "$1" -eq 0 ] && grep -q "de" <<< "$(ls "$2")" && grep -q "<i>T:T:Hello</i>" "$2/Clip.mix.srt"' _ "$RG_RC" "$RG_W/asked"
+    rg_run auto asked/Clip.mkv -l es --mix en --skip-steps sync --no-transcribe
+    ok "auto --mix en: embedded, the user's own subtitle is kept" bash -c '[ "$1" -eq 0 ] && cmp -s "$2" "$3"' _ "$RG_RC" "$RG/clip.en.srt" "$RG_W/asked/Clip.en.srt"
+fi
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════
