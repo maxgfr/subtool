@@ -4235,6 +4235,11 @@ printf 'WEBVTT\n\n1\n00:01.000 --> 00:02.500 line:0\nHello\n\n2\n00:00:03.000 --
 rg_run text t.vtt
 ok "text: only the words of a VTT file" [ "$RG_OUT" = $'Hello\n1984' ]
 
+# ── Convert: SSA, and the hard space of ASS ──
+printf '[Events]\nDialogue: Marked=0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Hello,\\hyou\\Nthere\n' > "$RG_W/old.ssa"
+rg_run convert old.ssa --to srt
+ok "convert from ssa: times, text and hard space" bash -c 'grep -qx "00:00:01,000 --> 00:00:02,500" "$1" && grep -qx "Hello, you" "$1" && grep -qx there "$1"' _ "$RG_W/old.srt"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

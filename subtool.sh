@@ -4557,7 +4557,7 @@ cmd_convert() {
     src == "ass" || src == "ssa" {
         if (/^Dialogue:/) {
             line = $0
-            sub(/^Dialogue: *[0-9]+,/, "", line)
+            sub(/^Dialogue: *(Marked=)?[0-9]+,/, "", line)
             # Extract start,end and text (field 9+)
             n = split(line, flds, ",")
             s = flds[1]; e = flds[2]
@@ -4571,6 +4571,8 @@ cmd_convert() {
             gsub(/\{[^}]*\}/, "", txt)
             # Convert \N to newline
             gsub(/\\N/, "\n", txt)
+            # \h is a hard space
+            gsub(/\\h/, " ", txt)
             # Remove leading/trailing whitespace
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", txt)
             count++
