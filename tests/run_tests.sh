@@ -4230,6 +4230,11 @@ printf '[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n' > "
 rg_run info i.ass
 ok "info: an ASS file, without timestamps" bash -c '[ "$1" -eq 0 ] && grep -qE "Start.*N/A" <<< "$2"' _ "$RG_RC" "$RG_OUT$RG_ERR"
 
+# ── Text: a VTT file ──
+printf 'WEBVTT\n\n1\n00:01.000 --> 00:02.500 line:0\nHello\n\n2\n00:00:03.000 --> 00:00:04.000\n1984\n' > "$RG_W/t.vtt"
+rg_run text t.vtt
+ok "text: only the words of a VTT file" [ "$RG_OUT" = $'Hello\n1984' ]
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

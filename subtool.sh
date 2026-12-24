@@ -5098,7 +5098,8 @@ cmd_text() {
     # Extract text lines only: skip indices, timestamps, and blank lines
     sed '1s/^\xef\xbb\xbf//' "$FILE_PATH" | tr -d '\r' | awk '
     # A bare number is an index only when a timestamp follows it
-    /^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> / { number = ""; next }
+    NR == 1 && /^WEBVTT/ { next }
+    /^([0-9]+:)?[0-9]{2}:[0-9]{2}[,.][0-9]{3} --> / { number = ""; next }
     number != "" { print number; number = "" }
     { gsub(/<\/?[a-zA-Z][^>]*>/, "") }
     /^[[:space:]]*$/ { next }
