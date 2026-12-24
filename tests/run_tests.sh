@@ -4294,6 +4294,16 @@ ok "mix --dry-run: says what it would write" has "$RG_ERR" "Would write: .*draft
 ok "--dry-run: nothing was sent to translate-shell" [ ! -e "$RG/sent" ]
 mv "$RG/trans" "$RG_BIN/trans"
 
+# ── auto --mix: a "|" in the name of the video ──
+if command -v ffmpeg &>/dev/null && command -v jq &>/dev/null; then
+    mkdir -p "$RG_W/bar"; ffmpeg -v error -f lavfi -i color=black:s=64x64:d=20 -c:v libx264 -preset ultrafast "$RG_W/bar/Film.srt|Cut.mkv" -y </dev/null
+    cp "$FIXTURES/basic.srt" "$RG_W/bar/Film.srt"
+    cp "$FIXTURES/basic_fr.srt" "$RG_W/bar/Film.srt|Cut.fr.srt"; cp "$FIXTURES/basic.srt" "$RG_W/bar/Film.srt|Cut.de.srt"
+    rg_run auto 'bar/Film.srt|Cut.mkv' -l fr --mix de --skip-steps sync
+    ok "auto --mix: a | in the name, the other subtitle is left alone" cmp -s "$FIXTURES/basic.srt" "$RG_W/bar/Film.srt"
+    ok "auto --mix: a | in the name, the mix is embedded" bash -c '[ "$1" -eq 0 ] && grep -q "<i>Willkommen" <<< "$(ffmpeg -v error -i "$2" -map 0:s:2 -f srt - </dev/null)"' _ "$RG_RC" "$RG_W/bar/Film.srt|Cut.mkv"
+fi
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

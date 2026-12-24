@@ -2886,10 +2886,8 @@ cmd_auto() {
             if $MIX_MODE && [[ "$_skip" != *",mix,"* ]] && ! $DRY_RUN; then
                 local mix_info=""
                 mix_info=$(_auto_mix "$video_file" "$work_srt" "$target") && {
-                    local _ml="${mix_info%%|*}"
-                    local _rest="${mix_info#*|}"
-                    mix_file="${_rest%%|*}"
-                    mix_source_srt="${_rest#*|}"
+                    local _ml
+                    { read -r _ml; IFS= read -r mix_file; IFS= read -r mix_source_srt; } <<< "$mix_info"
                     mix_source_lang="$_ml"
                     [[ "$mix_source_srt" == "$mix_file" ]] && mix_source_srt=""
                     if [[ "$SWAP_MIX" == "true" ]]; then
@@ -2988,10 +2986,8 @@ cmd_auto() {
                         fi
                         local mix_info=""
                         mix_info=$(_auto_mix "$video_file" "$target_srt" "$target" "$mix_existing_srt" "$mix_existing_lang") && {
-                            local _ml="${mix_info%%|*}"
-                            local _rest="${mix_info#*|}"
-                            mix_file="${_rest%%|*}"
-                            mix_source_srt="${_rest#*|}"
+                            local _ml
+                            { read -r _ml; IFS= read -r mix_file; IFS= read -r mix_source_srt; } <<< "$mix_info"
                             mix_source_lang="$_ml"
                             [[ "$mix_source_srt" == "$mix_file" ]] && mix_source_srt=""
                             if [[ "$SWAP_MIX" == "true" ]]; then
@@ -3077,10 +3073,8 @@ cmd_auto() {
                         if $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
                             local mix_info=""
                             mix_info=$(_auto_mix "$video_file" "$target_srt" "$target") && {
-                                local _ml="${mix_info%%|*}"
-                                local _rest="${mix_info#*|}"
-                                mix_file="${_rest%%|*}"
-                                mix_source_srt="${_rest#*|}"
+                                local _ml
+                                { read -r _ml; IFS= read -r mix_file; IFS= read -r mix_source_srt; } <<< "$mix_info"
                                 mix_source_lang="$_ml"
                                 [[ "$mix_source_srt" == "$mix_file" ]] && mix_source_srt=""
                                 if [[ "$SWAP_MIX" == "true" ]]; then
@@ -3199,10 +3193,8 @@ cmd_auto() {
                         if $MIX_MODE && [[ "$_skip" != *",mix,"* ]]; then
                             local mix_info=""
                             mix_info=$(_auto_mix "$video_file" "$target_srt" "$target") && {
-                                local _ml="${mix_info%%|*}"
-                                local _rest="${mix_info#*|}"
-                                mix_file="${_rest%%|*}"
-                                mix_source_srt="${_rest#*|}"
+                                local _ml
+                                { read -r _ml; IFS= read -r mix_file; IFS= read -r mix_source_srt; } <<< "$mix_info"
                                 mix_source_lang="$_ml"
                                 [[ "$mix_source_srt" == "$mix_file" ]] && mix_source_srt=""
                                 if [[ "$SWAP_MIX" == "true" ]]; then
@@ -3697,8 +3689,9 @@ _auto_mix() {
     local mix_output
     mix_output=$(_write_mix "${dir_name}/${name_no_ext}" "$target_srt" "$mix_source" "$do_swap" "$_mix_mode") || return 1
 
-    # Output lang|mix_path|source_path — caller embeds all three and handles cleanup
-    echo "${mix_lang}|${mix_output}|${mix_source}"
+    # Output lang, mix path and source path, one per line — caller embeds all three
+    # and handles cleanup
+    printf '%s\n' "$mix_lang" "$mix_output" "$mix_source"
     return 0
 }
 
