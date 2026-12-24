@@ -4216,6 +4216,12 @@ rg_run clean tagged.srt
 ok "clean: the words between two tags are kept" grep -qF 'I missed you' "$RG_W/tagged.clean.srt"
 ok "clean: a line of tags alone is removed" bash -c '! grep -qE "SLAMS|music" "$1" && grep -qx "Wait." "$1"' _ "$RG_W/tagged.clean.srt"
 
+# ── Mix: a "|" is text like any other ──
+printf '1\n00:00:01,000 --> 00:00:02,000\nleft | right\n\n' > "$RG_W/pipe.en.srt"
+printf '1\n00:00:01,000 --> 00:00:02,000\n| gauche | droite\n\n' > "$RG_W/pipe.fr.srt"
+rg_run mix pipe.en.srt --mix-with pipe.fr.srt
+ok "mix: the text after a | is kept, on both sides" bash -c 'grep -qxF "left | right" "$1" && grep -qxF "<i>| gauche | droite</i>" "$1"' _ "$RG_W/pipe.mix.srt"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # RESULTS
 # ══════════════════════════════════════════════════════════════════════════════

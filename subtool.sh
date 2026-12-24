@@ -4780,6 +4780,11 @@ _mix_subtitles() {
         s = int(ms / 1000);    f = ms - s * 1000
         return sprintf("%02d:%02d:%02d,%03d", h, m, s, f)
     }
+    # What follows the second "|": the text can hold some too
+    function text_of(line) {
+        sub(/^[^|]*\|[^|]*\|/, "", line)
+        return line
+    }
     function mymax(a, b) { return a > b ? a : b }
     function mymin(a, b) { return a < b ? a : b }
 
@@ -4789,14 +4794,14 @@ _mix_subtitles() {
         np++
         split($0, f, "|")
         ps[np] = ts2ms(f[1]); pe[np] = ts2ms(f[2])
-        pt[np] = f[3]; prs[np] = f[1]; pre[np] = f[2]
+        pt[np] = text_of($0); prs[np] = f[1]; pre[np] = f[2]
         next
     }
     {
         ns++
         split($0, f, "|")
         ss[ns] = ts2ms(f[1]); se[ns] = ts2ms(f[2])
-        st[ns] = f[3]; srs[ns] = f[1]; sre[ns] = f[2]
+        st[ns] = text_of($0); srs[ns] = f[1]; sre[ns] = f[2]
     }
 
     END {
