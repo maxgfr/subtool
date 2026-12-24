@@ -12,7 +12,7 @@ All-in-one CLI for subtitle management: download, translate, transcribe, convert
 - **Transcription** — generate subtitles from video audio via Whisper (local) or OpenAI API
 - **Smart parsing** — auto-detects movies, episodes, seasons, ranges, IMDb IDs
 - **Format conversion** between SRT, VTT, and ASS
-- **Language learning mix** — dual-language subtitles (learning language on top, native language below in italic)
+- **Language learning mix** — dual-language subtitles (one language on top, the other below in italic; `--swap` reverses them)
 - **Subtitle tools**: info, clean, sync, fix, merge, mix, extract, embed, text, diff
 - **Auto-sync** with video using [ffsubsync](https://github.com/smacke/ffsubsync)
 - **Folder scan** — auto-download subtitles for all video files in a directory
@@ -115,8 +115,8 @@ subtool auto ~/Movies/Die.Discounter -l fr -p claude-code # use Claude for trans
 subtool auto ~/Movies/Die.Discounter -l fr -p codex --trust-codex-input # only for trusted subtitle sources
 subtool auto ~/Movies/Die.Discounter -l fr -p openai      # use OpenAI for translation
 subtool auto movie.mkv -l fr                              # single file
-subtool auto movie.mkv -l fr --mix                        # dual-language: auto-detect + FR
-subtool auto movie.mkv -l fr --mix de                     # dual-language: DE (top) + FR (bottom)
+subtool auto movie.mkv -l fr --mix                        # dual-language: FR (top) + another language it finds (bottom)
+subtool auto movie.mkv -l fr --mix de                     # dual-language: FR (top) + DE (bottom); --swap reverses
 subtool auto movie.mkv -l fr --mix de --mix-translate     # translate FR→DE for mix (no download)
 subtool auto ~/Movies/Die.Discounter -l en,fr             # multi-language
 subtool auto ~/Movies/Die.Discounter -l fr --no-embed     # skip embed
