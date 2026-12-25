@@ -4036,6 +4036,18 @@ rg_titles "$(rg_sub amelie 5 '"Amélie"' 2001)"; rg_run get -q "Amélie" -l fr -
 ok "title: accents, with the iconv of macOS" bash -c 'grep -q "query-amelie/" "$1" && grep -q "amelie.gz" "$1"' _ "$RG/curl.log"
 rm "$RG_BIN/iconv"
 
+# ── ffsubsync drops the cues it moves before 0 ──
+cp "$RG_BIN/ffsubsync" "$RG/ffsubsync.keep"
+printf '1\n00:00:00,500 --> 00:00:01,000\nLogo\n\n2\n00:00:03,000 --> 00:00:06,500\nFirst\nline\n\n3\n00:00:08,000 --> 00:00:10,500\nSecond\n\n4\n00:00:12,000 --> 00:00:14,500\nThird\n\n' > "$RG_W/late.srt"
+printf '1\n00:00:04,800 --> 00:00:07,300\nSecond\n\n2\n00:00:08,800 --> 00:00:11,300\nThird\n\n' > "$RG/synced.srt"
+printf '#!/usr/bin/env bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && cp "%s" "$2"; shift; done\nexit 0\n' "$RG/synced.srt" > "$RG_BIN/ffsubsync"
+cp "$FIXTURES/basic.srt" "$RG_W/ref.srt"; rg_run autosync late.srt --ref ref.srt -o synced
+ok "autosync: the first line is kept, cut at 0" bash -c 'printf "1\n00:00:00,000 --> 00:00:03,300\nFirst\nline\n\n2\n00:00:04,800 --> 00:00:07,300\nSecond\n\n3\n00:00:08,800 --> 00:00:11,300\nThird\n\n" | cmp -s - "$1"' _ "$RG_W/synced/late.synced.srt"
+ok "autosync: nothing else is left in the folder" [ "$(ls "$RG_W/synced")" = late.synced.srt ]
+printf '1\n00:00:04,800 --> 00:00:07,300\nOther text\n\n' > "$RG/synced.srt"; rg_run autosync late.srt --ref ref.srt -o synced
+ok "autosync: a result that isn't the same subtitle is left as it is" cmp -s "$RG/synced.srt" "$RG_W/synced/late.synced.srt"
+mv "$RG/ffsubsync.keep" "$RG_BIN/ffsubsync"
+
 rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.invalid/one.gz|200|$RG/one.gz"
 rm -rf "$RG_W/out"
 rg_run get -q "Show S01E01-E03" -l en,fr -o out

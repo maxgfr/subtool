@@ -3936,6 +3936,47 @@ _shift_srt_inplace() {
     fi
 }
 
+# ffsubsync drops a cue that its shift makes start before 0, even when most of it is still
+# heard: the first line of a film. Those cues are put back, cut at 0.
+# Usage: _restore_first_cues <file given to ffsubsync> <file it wrote>
+_restore_first_cues() {
+    case "$2" in *.[Ss][Rr][Tt]) ;; *) return 0 ;; esac
+    local before="${2%.*}.before.$$" full="${2%.*}.full.$$"
+    sed $'1s/^\xef\xbb\xbf//' "$1" | tr -d '\r' > "$before"
+    if sed $'1s/^\xef\xbb\xbf//' "$2" | tr -d '\r' | awk '
+    function ts2ms(ts,    a) { split(ts, a, /[:,.]/); return a[1]*3600000 + a[2]*60000 + a[3]*1000 + a[4] }
+    function ms2ts(ms,    h, m, s) {
+        ms = int(ms + 0.5); h = int(ms / 3600000); ms %= 3600000; m = int(ms / 60000); ms %= 60000; s = int(ms / 1000)
+        return sprintf("%02d:%02d:%02d,%03d", h, m, s, ms % 1000)
+    }
+    BEGIN { RS = ""; FS = "\n" }
+    {
+        for (i = 1; i <= NF && $i !~ / --> /; i++) ;
+        if (i > NF) next
+        body = ""; for (j = i + 1; j <= NF; j++) body = body $j "\n"
+        split($i, p, " --> "); sub(/ .*/, "", p[2])
+        if (FILENAME != "-") { n++; from[n] = ts2ms(p[1]); to[n] = ts2ms(p[2]); text[n] = body }
+        else { m++; sfrom[m] = ts2ms(p[1]); line[m] = $i; stext[m] = body }
+    }
+    END {
+        lost = n - m
+        # Only the first cues are missing, or this is not what happened
+        if (m < 1 || lost < 1) exit 1
+        for (i = 1; i <= m; i++) if (stext[i] != text[i + lost]) exit 1
+        scale = (m > 1 && from[n] > from[lost + 1]) ? (sfrom[m] - sfrom[1]) / (from[n] - from[lost + 1]) : 1
+        for (i = 1; i <= lost; i++) {
+            a = sfrom[1] + (from[i] - from[lost + 1]) * scale; b = sfrom[1] + (to[i] - from[lost + 1]) * scale
+            if (b <= 0) continue
+            printf "%d\n%s --> %s\n%s\n", ++k, ms2ts(a < 0 ? 0 : a), ms2ts(b), text[i]
+        }
+        if (!k) exit 1
+        for (i = 1; i <= m; i++) printf "%d\n%s\n%s\n", ++k, line[i], stext[i]
+    }' "$before" - > "$full"; then
+        mv -f "$full" "$2"
+    fi
+    rm -f "$before" "$full"
+}
+
 # Helper for auto-sync (sync subtitle with video via ffsubsync)
 _auto_sync() {
     local video="$1" sub="$2" lang="${3:-}"
@@ -3983,6 +4024,7 @@ _auto_sync() {
     local sync_ok=false
     if "${ffsubsync_cmd[@]}" "$sync_ref" -i "$sub" -o "$synced" ${ref_stream_args[@]+"${ref_stream_args[@]}"} 2>&1 | tee "$sync_log" >&2; then
         if [[ -s "$synced" ]]; then
+            _restore_first_cues "$sub" "$synced"
             mv "$synced" "$sub"
             log "Sync OK: $(basename "$sub")"
             sync_ok=true
@@ -5183,6 +5225,7 @@ cmd_mix() {
             sec_tmp="$CACHE_DIR/_mix_sec_synced_$$.srt"
             info "Sync: aligning $(basename "$secondary") to $(basename "$primary")"
             if "${ffsubsync_cmd[@]}" "$primary" -i "$secondary" -o "$sec_tmp" >&2 2>&1 && [[ -s "$sec_tmp" ]]; then
+                _restore_first_cues "$secondary" "$sec_tmp"
                 sec_for_mix="$sec_tmp"
                 log "Sync OK: secondary aligned to primary"
             else
@@ -5904,7 +5947,8 @@ cmd_autosync() {
     PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
     ffsubsync_args+=(-o "$PARTIAL_FILE")
 
-    if "${ffsubsync_cmd[@]}" "${ffsubsync_args[@]}" >&2 && [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
+    if "${ffsubsync_cmd[@]}" "${ffsubsync_args[@]}" >&2 && [[ -s "$PARTIAL_FILE" ]] &&
+        _restore_first_cues "$FILE_PATH" "$PARTIAL_FILE" && mv -f "$PARTIAL_FILE" "$output"; then
         log "Auto sync: $output"
     else
         err "ffsubsync failed"
