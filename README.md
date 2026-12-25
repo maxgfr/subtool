@@ -13,6 +13,8 @@ All-in-one CLI for subtitle management: download, translate, transcribe, convert
 - **Smart parsing** — auto-detects movies, episodes, seasons, ranges, IMDb IDs
 - **Format conversion** between SRT, VTT, and ASS
 - **Language learning mix** — dual-language subtitles (one language on top, the other below in italic; `--swap` reverses them)
+- **Track order** — put the audio and subtitle tracks of a language first, and make them the default ones (`subtool order movie.mkv -l fr,en`)
+- **Agent skill** — ask your coding agent in plain words: "put French first, in the audio and the subtitles"
 - **Subtitle tools**: info, clean, sync, fix, merge, mix, extract, embed, text, diff
 - **Auto-sync** with video using [ffsubsync](https://github.com/smacke/ffsubsync)
 - **Folder scan** — auto-download subtitles for all video files in a directory
@@ -184,6 +186,13 @@ subtool extract video.mkv --track 2        # extract specific track
 # Embed subtitles into video
 subtool embed video.mkv --sub subs.srt -l fr
 
+# Order the tracks: French first, then English, then the others (audio and subtitles)
+subtool order movie.mkv                    # list the tracks, change nothing
+subtool order movie.mkv -l fr,en           # the first track of each kind becomes the default one
+subtool order movie.mkv -l fr --only audio # or --only subs
+subtool order ~/Movies/Dark -l fr --dry-run # a whole folder; shows the new order, writes nothing
+subtool order movie.mkv -l fr --keep-files # writes movie.ordered.mkv, keeps the original
+
 # Export plain text (no timestamps)
 subtool text subs.srt > script.txt
 
@@ -205,6 +214,23 @@ subtool completions fish > ~/.config/fish/completions/subtool.fish  # fish
 subtool manpage | man -l -
 ```
 
+`order` replaces the video once the new one is complete, without encoding anything
+again. In the same language, a full track comes before a forced, commentary or SDH
+one. It exits with 1, and leaves the video as it is, when no track is in an asked language.
+
+## Use it from a coding agent
+
+The repository holds an [agent skill](skills/subtool/SKILL.md) for Claude Code, Codex, Cursor and others:
+
+```bash
+npx skills add maxgfr/subtool --skill subtool -g
+```
+
+Then ask in plain words, in any language: "put the French tracks first in this folder,
+audio and subtitles", "find French subtitles for this film", "translate these subtitles
+to Spanish", "these subtitles are two seconds late". The skill runs the `subtool` command,
+which has to be installed.
+
 ## Flags
 
 | Flag | Description |
@@ -223,6 +249,7 @@ subtool manpage | man -l -
 | `--chunk-size <n>` | Translation chunk size in lines (default: 80 google, 500 LLM) |
 | `--max-tokens <n>` | Max output tokens for LLM translation (default: auto per provider) |
 | `--all` | Extract all subtitle tracks at once (`extract` command) |
+| `--only <audio\|subs>` | Order only the audio, or only the subtitle tracks (`order` command) |
 | `--track <num>` | Extract a specific subtitle track (`extract` command) |
 | `--mix [lang]` | Enable dual-language mix in `auto` mode (optional language, e.g. `--mix de`; auto-detects if omitted) |
 | `--mix-with <file>` | Second file for `mix` (dual-language subtitles) |
@@ -377,4 +404,4 @@ The `scan` command recursively finds video files in a directory and auto-downloa
 
 ## License
 
-[MIT](License)
+[MIT](LICENSE)

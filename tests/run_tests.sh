@@ -3790,6 +3790,23 @@ if [[ "$default_tracks_status" -ne 0 ]]; then
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════
+section "Track order, odd streams and language codes"
+
+if command -v ffmpeg &>/dev/null; then
+    out=$(SUBTOOL="$SUBSYNC" "${BASH}" "$PROJECT_DIR/tests/order_tracks.sh" 2>&1) && order_status=0 || order_status=$?
+    while IFS= read -r line; do
+        case "$line" in
+            "PASS: "*) assert "${line#PASS: }" 0 ;;
+            "FAIL: "*) assert "${line#FAIL: }" 1 ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <<< "$out"
+    assert_exit_code "order_tracks.sh ran to its end" 0 "$order_status"
+else
+    printf "  ${YELLOW}SKIP${NC}  track order: ffmpeg not available\n"
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
 section "The user's files, tracks and keys"
 
 if command -v ffmpeg &>/dev/null; then

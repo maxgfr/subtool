@@ -1775,6 +1775,8 @@ ${BOLD}COMMANDS${NC}
     extract     Extract subtitles from a video (MKV, MP4)
     embed       Embed an SRT into a video
     strip       Remove all subtitle tracks from a video (replaces original, --keep-files to keep both)
+    order       Put the audio and subtitle tracks of a language first in a video, or a folder of videos
+                (replaces original, --keep-files to keep both)
     text        Export plain text from subtitle (no timestamps)
     diff        Compare two subtitle files side by side
     config      Display/edit configuration (config set <KEY> <VALUE>)
@@ -1813,6 +1815,7 @@ ${BOLD}OPTIONS${NC}
     --sub <file>              SRT file to embed in a video
     --track <num>             Track to extract (single track)
     --all                     Extract all subtitle tracks at once
+    --only <audio|subs>       Order only the audio, or only the subtitle tracks
     --url <url>               Download a subtitle from an opensubtitles.org URL
     --embed                   Embed subtitles in video (auto: active by default)
     --no-embed                Disable automatic embedding
@@ -1889,6 +1892,11 @@ ${BOLD}EXAMPLES${NC}
     $SCRIPT_NAME embed movie.mkv --sub movie.fr.srt -l fr
     $SCRIPT_NAME strip movie.mkv                            # remove all subs (replaces original)
     $SCRIPT_NAME strip movie.mkv --keep-files               # keep original, output movie.clean.mkv
+
+    # Track order: French first, then English, then the others; the first one is the default
+    $SCRIPT_NAME order movie.mkv                            # list the tracks, change nothing
+    $SCRIPT_NAME order movie.mkv -l fr,en
+    $SCRIPT_NAME order ~/Movies/Dark -l de --only audio
 
     # Transcribe (generate subtitles from audio)
     $SCRIPT_NAME transcribe movie.mkv
@@ -3708,30 +3716,41 @@ _auto_mix() {
     return 0
 }
 
-# Helper: map 2-letter lang to 3-letter ISO 639-2 code (used by ffprobe)
-_lang_to_iso639_2() {
-    case "$1" in
-        fr|fre|fra) echo "fre" ;; en|eng)     echo "eng" ;; es|spa)     echo "spa" ;;
-        de|ger|deu) echo "ger" ;; it|ita)     echo "ita" ;; pt|por)     echo "por" ;;
-        ru|rus)     echo "rus" ;; ar|ara)     echo "ara" ;; ja|jpn)     echo "jpn" ;;
-        ko|kor)     echo "kor" ;; zh|chi|zho) echo "chi" ;; nl|dut|nld) echo "dut" ;;
-        pl|pol)     echo "pol" ;; sv|swe)     echo "swe" ;; da|dan)     echo "dan" ;;
-        fi|fin)     echo "fin" ;; no|nor)     echo "nor" ;; tr|tur)     echo "tur" ;;
-        *)          echo "$1" ;;
-    esac
+# Every spelling of a language: the 2-letter code, the 3-letter one written in the
+# files, then the other 3-letter codes found in them (a French track is "fre" or "fra").
+_LANG_CODES="en:eng fr:fre:fra de:ger:deu es:spa it:ita pt:por nl:dut:nld ru:rus ja:jpn zh:chi:zho ko:kor
+    ar:ara pl:pol tr:tur sv:swe da:dan no:nor:nob:nb fi:fin cs:cze:ces ro:rum:ron hu:hun el:gre:ell he:heb
+    th:tha vi:vie id:ind ms:may:msa hi:hin bn:ben ta:tam te:tel mr:mar gu:guj kn:kan ml:mal pa:pan ur:urd
+    ne:nep si:sin my:bur:mya km:khm lo:lao mn:mon ka:geo:kat hy:arm:hye az:aze uz:uzb kk:kaz tl:tgl:fil
+    jv:jav su:sun uk:ukr bg:bul hr:hrv sr:srp sk:slo:slk sl:slv et:est lv:lav lt:lit ca:cat gl:glg
+    eu:baq:eus af:afr sw:swa am:amh yo:yor zu:zul xh:xho ha:hau ig:ibo so:som rw:kin mg:mlg is:ice:isl
+    ga:gle cy:wel:cym sq:alb:sqi mk:mac:mkd bs:bos be:bel mt:mlt lb:ltz fo:fao fa:per:fas ku:kur ps:pus
+    tg:tgk tk:tuk ky:kir tt:tat or:ori as:asm sd:snd bo:tib:bod ug:uig ht:hat eo:epo la:lat yi:yid"
+
+# Helper: the _LANG_CODES entry of a language, in any spelling ("pt-BR" is Portuguese)
+_lang_entry() {
+    local code="${1%%[-_]*}" entry
+    case "$code" in *[A-Z]*) code=$(tr '[:upper:]' '[:lower:]' <<< "$code") ;; esac
+    [[ -n "$code" ]] || return 1
+    for entry in $_LANG_CODES; do
+        case ":$entry:" in *":$code:"*) echo "$entry"; return 0 ;; esac
+    done
+    return 1
 }
 
-# Helper: map 3-letter ISO 639-2 code back to 2-letter code
+# Helper: map a language to its 3-letter ISO 639-2 code (used by ffprobe)
+_lang_to_iso639_2() {
+    local entry
+    entry=$(_lang_entry "$1") || { echo "$1"; return 0; }
+    entry="${entry#*:}"
+    echo "${entry%%:*}"
+}
+
+# Helper: map a language to its 2-letter code
 _iso639_2_to_lang() {
-    case "$1" in
-        fre|fra) echo "fr" ;; eng)     echo "en" ;; spa)     echo "es" ;;
-        ger|deu) echo "de" ;; ita)     echo "it" ;; por)     echo "pt" ;;
-        rus)     echo "ru" ;; ara)     echo "ar" ;; jpn)     echo "ja" ;;
-        kor)     echo "ko" ;; chi|zho) echo "zh" ;; dut|nld) echo "nl" ;;
-        pol)     echo "pl" ;; swe)     echo "sv" ;; dan)     echo "da" ;;
-        fin)     echo "fi" ;; nor)     echo "no" ;; tur)     echo "tr" ;;
-        *)       echo "$1" ;;
-    esac
+    local entry
+    entry=$(_lang_entry "$1") || { echo "$1"; return 0; }
+    echo "${entry%%:*}"
 }
 
 # jq: what a subtitle stream says of the run that embedded it, {t: title, s: shift},
@@ -3751,8 +3770,8 @@ _is_default_stream() {
 _find_own_stream() {
     local video="$1" lang="$2" title="$3" found
     found=$(ffprobe -v quiet -print_format json -show_streams -select_streams s "$video" 2>/dev/null |
-        jq -r --arg l "$(_lang_to_iso639_2 "$lang")" --arg t "$title" \
-            "[.streams[] | select(.tags.language == \$l) | . as \$s | $_OWN_TRACK_JQ | select(.t == \$t) | \"\(\$s.index) \(.s)\"] | last // empty" 2>/dev/null) || return 1
+        jq -r --arg l "$(_lang_to_iso639_2 "$lang")" --arg c "$lang" --arg t "$title" \
+            "[.streams[] | select(.tags.language == \$l or .tags.language == \$c) | . as \$s | $_OWN_TRACK_JQ | select(.t == \$t) | \"\(\$s.index) \(.s)\"] | last // empty" 2>/dev/null) || return 1
     [[ -n "$found" ]] && echo "$found"
 }
 
@@ -3772,7 +3791,7 @@ _find_subtitle_stream_index() {
         idx=$(echo "$idx" | tr -d '[:space:]')
         [[ $'\n'"$own"$'\n' == *$'\n'"$idx"$'\n'* ]] && continue
         stream_lang=$(echo "$stream_lang" | tr -d '[:space:]')
-        if [[ "$stream_lang" == "$lang" || "$stream_lang" == "$lang3" ]]; then
+        if [[ "$stream_lang" == "$lang" || "$(_lang_to_iso639_2 "$stream_lang")" == "$lang3" ]]; then
             echo "$idx"
             return 0
         fi
@@ -3812,11 +3831,11 @@ _find_audio_stream() {
     local audio_idx=0
     while IFS= read -r stream_lang; do
         stream_lang=$(echo "$stream_lang" | tr -d '[:space:]')
-        if [[ "$stream_lang" == "$lang" || "$stream_lang" == "$lang3" ]]; then
+        if [[ "$stream_lang" == "$lang" || "$(_lang_to_iso639_2 "$stream_lang")" == "$lang3" ]]; then
             echo "a:$audio_idx"
             return 0
         fi
-        ((audio_idx++))
+        ((audio_idx++)) || true
     done < <(ffprobe -v error -select_streams a -show_entries stream_tags=language -of csv=p=0 "$video" 2>/dev/null)
 
     return 1
@@ -4121,6 +4140,25 @@ _sub_codec() {
     esac
 }
 
+# Helper: the ffmpeg arguments that copy every stream of a video, in COPY_MAPS.
+# Left out (their indexes in LEFT_OUT): the chapter and timecode tracks of MP4/MOV,
+# which ffmpeg writes again by itself and would double or refuse, and the streams of
+# an unknown kind, with which it writes no file at all.
+_set_copy_maps() {
+    local idx tag
+    COPY_MAPS=(-map 0)
+    LEFT_OUT=" "
+    while read -r idx tag; do
+        COPY_MAPS+=(-map "-0:$idx")
+        LEFT_OUT+="$idx "
+        case "$tag" in tmcd|text) ;; *) warn "Stream $idx ($tag) can't be copied by ffmpeg: left out" ;; esac
+    done < <(ffprobe -v quiet -print_format json -show_streams -show_chapters "$1" 2>/dev/null |
+        jq -r '(.chapters | length > 0) as $chapters | .streams[]
+            | select((.codec_type | IN("video", "audio", "subtitle", "attachment") | not)
+                and ((.codec_name // "unknown") == "unknown" or ($chapters and .codec_name == "bin_data" and .codec_tag_string == "text")))
+            | "\(.index) \(.codec_tag_string // "?")"' 2>/dev/null)
+}
+
 # Helper for auto-embed (embed srt into video, replace original)
 STRIPPED_VIDEOS=$'\n'
 _auto_embed() {
@@ -4145,7 +4183,8 @@ _auto_embed() {
     case "$STRIPPED_VIDEOS" in *$'\n'"$video"$'\n'*) strip_now=false ;; esac
     # The tracks are left out of the new file in the same pass that adds the new one:
     # the video is replaced once both are done, or not at all.
-    local map_args=(-map 0)
+    _set_copy_maps "$video"
+    local map_args=("${COPY_MAPS[@]}")
     if [[ "$strip_now" == "true" && "$sub_count" -gt 0 ]]; then
         info "Stripping $sub_count existing subtitle track(s): $(basename "$video")"
         map_args+=(-map -0:s)
@@ -4176,8 +4215,8 @@ _auto_embed() {
 
     # The same track from an earlier run is replaced
     local sidx dropped=" " new_idx="$sub_count"
-    for sidx in $(echo "$streams_json" | jq -r --arg l "$lang_iso" --arg t "$lang_title" \
-        ".streams | to_entries[] | .key as \$k | .value | select(.tags.language == \$l) | $_OWN_TRACK_JQ | select(.t == \$t) | \$k" 2>/dev/null); do
+    for sidx in $(echo "$streams_json" | jq -r --arg l "$lang_iso" --arg c "$lang" --arg t "$lang_title" \
+        ".streams | to_entries[] | .key as \$k | .value | select(.tags.language == \$l or .tags.language == \$c) | $_OWN_TRACK_JQ | select(.t == \$t) | \$k" 2>/dev/null); do
         map_args+=(-map "-0:s:$sidx")
         dropped+="$sidx "
         new_idx=$((new_idx - 1))
@@ -4354,17 +4393,17 @@ cmd_info() {
     local sample_text
     sample_text=$(grep -vE '^[0-9]+$|^$|^[0-9]{2}:' "$FILE_PATH" | head -20 | tr '\n' ' ' || true)
     local detected_lang="?"
-    if echo "$sample_text" | grep -qiE '\b(the|and|is|are|you|that|this|have|with)\b'; then
+    if grep -qiE '\b(the|and|is|are|you|that|this|have|with)\b' <<< "$sample_text"; then
         detected_lang="en (English)"
-    elif echo "$sample_text" | grep -qiE '\b(le|la|les|des|est|une|que|pas|avec|dans)\b'; then
+    elif grep -qiE '\b(le|la|les|des|est|une|que|pas|avec|dans)\b' <<< "$sample_text"; then
         detected_lang="fr (French)"
-    elif echo "$sample_text" | grep -qiE '\b(der|die|das|und|ist|ein|nicht|ich|mit|auf)\b'; then
+    elif grep -qiE '\b(der|die|das|und|ist|ein|nicht|ich|mit|auf)\b' <<< "$sample_text"; then
         detected_lang="de (German)"
-    elif echo "$sample_text" | grep -qiE '\b(el|la|los|las|que|del|una|por|con|para)\b'; then
+    elif grep -qiE '\b(el|la|los|las|que|del|una|por|con|para)\b' <<< "$sample_text"; then
         detected_lang="es (Spanish)"
-    elif echo "$sample_text" | grep -qiE '\b(il|la|che|non|per|una|con|sono|del|questo)\b'; then
+    elif grep -qiE '\b(il|la|che|non|per|una|con|sono|del|questo)\b' <<< "$sample_text"; then
         detected_lang="it (Italian)"
-    elif echo "$sample_text" | grep -qiE '\b(o|que|de|da|em|um|uma|com|para|por)\b'; then
+    elif grep -qiE '\b(o|que|de|da|em|um|uma|com|para|por)\b' <<< "$sample_text"; then
         detected_lang="pt (Portuguese)"
     fi
 
@@ -5506,8 +5545,9 @@ cmd_embed() {
     sub_lang_iso=$(_lang_to_iso639_2 "$sub_lang")
 
     # Build ffmpeg command with proper mapping and metadata for ALL subtitle streams
+    _set_copy_maps "$FILE_PATH"
     local ffmpeg_cmd=(ffmpeg -v quiet -i "$FILE_PATH" -i "$EMBED_SUB"
-        -map 0 -map 1:0 -c copy -c:s:"$sub_count" "$sub_codec")
+        "${COPY_MAPS[@]}" -map 1:0 -c copy -c:s:"$sub_count" "$sub_codec")
 
     # Preserve/fix metadata for existing subtitle streams
     local sidx
@@ -5579,6 +5619,7 @@ cmd_strip() {
     $DRY_RUN && return 0
 
     local ext="${FILE_PATH##*.}"
+    _set_copy_maps "$FILE_PATH"
 
     if $KEEP_FILES; then
         # --keep-files: write to .clean.ext alongside original
@@ -5586,7 +5627,7 @@ cmd_strip() {
         base_name=$(basename "$FILE_PATH" | sed 's/\.[^.]*$//')
         local output="${OUTPUT_DIR}/${base_name}.clean.${ext}"
         PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
-        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
+        if ffmpeg -v quiet -i "$FILE_PATH" "${COPY_MAPS[@]}" -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
             [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$output"; then
             log "Cleaned video: $output (original kept)"
         else
@@ -5596,7 +5637,7 @@ cmd_strip() {
     else
         # Default: replace original file in-place
         PARTIAL_FILE="${FILE_PATH%.${ext}}.tmp.$$.${ext}"
-        if ffmpeg -v quiet -i "$FILE_PATH" -map 0 -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
+        if ffmpeg -v quiet -i "$FILE_PATH" "${COPY_MAPS[@]}" -map -0:s -c copy "$PARTIAL_FILE" -y 2>/dev/null &&
             [[ -s "$PARTIAL_FILE" ]] && mv -f "$PARTIAL_FILE" "$FILE_PATH"; then
             log "Stripped subtitles: $(basename "$FILE_PATH")"
         else
@@ -5604,6 +5645,133 @@ cmd_strip() {
             return 1
         fi
     fi
+}
+
+# ── Command: order (put the tracks of a language first) ──────────────────────
+ORDER_ONLY=""
+cmd_order() {
+    [[ -z "$FILE_PATH" && -z "$SCAN_DIR" ]] && die "Specify a video file or a folder (e.g., subtool $COMMAND video.mkv -l fr,en)"
+    case "$ORDER_ONLY" in ""|audio|subs) ;; *) die "--only takes audio or subs, got: $ORDER_ONLY" ;; esac
+    if ! command -v ffmpeg &>/dev/null || ! command -v ffprobe &>/dev/null; then
+        die "ffmpeg/ffprobe required. Install: brew install ffmpeg"
+    fi
+
+    if [[ -z "$SCAN_DIR" ]]; then
+        [[ -f "$FILE_PATH" ]] || die "Video not found: $FILE_PATH"
+        _order_video "$FILE_PATH" "$OUTPUT_DIR"
+        return
+    fi
+
+    local video found=0 failed=0
+    while IFS= read -r -d '' video <&3; do
+        found=$((found + 1))
+        _order_video "$video" "$(dirname "$video")" || failed=$((failed + 1))
+    done 3< <(find "$SCAN_DIR" -type f \( -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.avi" -o -iname "*.mov" -o -iname "*.wmv" -o -iname "*.flv" -o -iname "*.webm" -o -iname "*.m4v" -o -iname "*.mpg" -o -iname "*.mpeg" -o -iname "*.ts" \) ! -name "*.tmp.*" ! -name "*.ordered.*" -print0 2>/dev/null | sort -z)
+    [[ "$found" -gt 0 ]] || { err "No video in $SCAN_DIR"; return 1; }
+    [[ "$failed" -eq 0 ]] || { err "$failed of $found video(s) not ordered"; return 1; }
+}
+
+# Usage: _order_video <video> <folder of the copy, with --keep-files>
+# The asked languages come first, in their order, then the other tracks as they were.
+# In a language, a full track comes before a forced, commentary or SDH one. The first
+# track becomes the default one; the other flags are kept.
+_order_video() {
+    local video="$1" out_dir="$2" wanted=() lang streams
+    while IFS= read -r lang; do
+        lang="${lang//[[:space:]]/}"
+        [[ -n "$lang" ]] && wanted+=("$(_lang_to_iso639_2 "$lang")")
+    done <<< "${LANG_TARGET//,/$'\n'}"
+
+    header "Order tracks: $(basename "$video")"
+    # One line per audio or subtitle track. The title comes last: it may hold anything.
+    streams=$(ffprobe -v quiet -print_format json -show_streams "$video" 2>/dev/null | jq -r '.streams[]
+        | select(.codec_type == "audio" or .codec_type == "subtitle") | .disposition as $d | (.tags.title // "") as $title
+        | [.index, .codec_type[0:1], $d.default,
+           (if $d.forced + $d.comment + $d.hearing_impaired + $d.visual_impaired > 0
+                or ($title | test("forc(ed|é)|comment(ary|aire)|\\bSDH\\b|audio.?desc"; "i")) then 1 else 0 end),
+           (.codec_name // "?"), (.tags.language // "und" | gsub("[^A-Za-z-]"; "")), ($title | gsub("[[:cntrl:]]"; " "))]
+        | join(" ")' 2>/dev/null) || streams=""
+    [[ -n "$streams" ]] || { err "No audio or subtitle track in $(basename "$video")"; return 1; }
+
+    local kind label changed=false matched=false
+    local order_a=() order_s=() flags=()
+    for kind in a s; do
+        label="audio"; [[ "$kind" == s ]] && label="subtitle"
+        local lines="" pos=0 idx type def second codec title rank i
+        while read -r idx type def second codec lang title <&3; do
+            [[ "$type" == "$kind" ]] || continue
+            [[ "$lang" == und && "$kind" == s && ${#wanted[@]} -gt 0 ]] && lang=$(_detect_stream_lang "$video" "$pos" </dev/null)
+            rank=999
+            for ((i=0; i<${#wanted[@]}; i++)); do
+                [[ "$(_lang_to_iso639_2 "$lang")" == "${wanted[$i]}" ]] && { rank=$i; break; }
+            done
+            [[ $rank -eq 999 ]] && second=0
+            lines+="$rank $second $pos $idx $def $codec $lang $title"$'\n'
+            pos=$((pos + 1))
+        done 3<<< "$streams"
+        [[ $pos -eq 0 ]] && continue
+
+        local ordered=false
+        if [[ ${#wanted[@]} -gt 0 && ( -z "$ORDER_ONLY" || "${ORDER_ONLY:0:1}" == "$kind" ) ]]; then
+            lines=$(sort -n -k1,1 -k2,2 -k3,3 <<< "${lines%$'\n'}")$'\n'
+            if [[ "${lines%% *}" == 999 ]]; then
+                warn "No $label track in ${LANG_TARGET}: left as they are"
+            else
+                ordered=true; matched=true
+            fi
+        fi
+
+        info "$label tracks:"
+        local new=0 old
+        while read -r rank second old idx def codec lang title <&3; do
+            if $ordered; then
+                local first=0; [[ $new -eq 0 ]] && first=1
+                [[ "$old" -eq "$new" && "$def" -eq "$first" ]] || changed=true
+                def=$first
+                if [[ $first -eq 1 ]]; then flags+=("-disposition:$kind:$new" +default); else flags+=("-disposition:$kind:$new" -default); fi
+            fi
+            [[ "$kind" == a ]] && order_a+=("$idx") || order_s+=("$idx")
+            $QUIET || printf "  ${BOLD}%2d${NC}) [${CYAN}%s${NC}] %s (%s)%s\n" "$new" "$lang" "${title:-$(_lang_title "$lang")}" "$codec" "$([[ "$def" -eq 1 ]] && echo " default")" >&2
+            new=$((new + 1))
+        done 3<<< "${lines%$'\n'}"
+    done
+
+    if [[ ${#wanted[@]} -eq 0 ]]; then
+        info "Nothing changed: say which languages come first, e.g. -l fr,en"
+        return 0
+    fi
+    $matched || { err "No track in $LANG_TARGET: $(basename "$video") is unchanged"; return 1; }
+    $changed || { log "Already in this order: $(basename "$video")"; return 0; }
+
+    local ext="${video##*.}" output="$video" base
+    base=$(basename "$video")
+    $KEEP_FILES && output="$out_dir/${base%.*}.ordered.$ext"
+    _dry_run "$output" && return 0
+
+    # Every stream keeps its place, but the audio and subtitle ones, dealt again in the new order
+    _set_copy_maps "$video"
+    local maps=() na=0 ns=0 count=0
+    while read -r idx type; do
+        case "$LEFT_OUT" in *" $idx "*) continue ;; esac
+        case "$type" in
+            audio)    idx="${order_a[$na]}"; na=$((na + 1)) ;;
+            subtitle) idx="${order_s[$ns]}"; ns=$((ns + 1)) ;;
+        esac
+        maps+=(-map "0:$idx")
+    done < <(ffprobe -v quiet -print_format json -show_streams "$video" 2>/dev/null | jq -r '.streams[] | "\(.index) \(.codec_type)"')
+
+    PARTIAL_FILE="${output%.*}.tmp.$$.$ext"
+    local why=""
+    if why=$(ffmpeg -nostdin -v error -i "$video" "${maps[@]}" -c copy "${flags[@]}" "$PARTIAL_FILE" -y 2>&1) && [[ -s "$PARTIAL_FILE" ]]; then
+        count=$(ffprobe -v quiet -print_format json -show_streams "$PARTIAL_FILE" 2>/dev/null | jq '[.streams[] | select(.codec_type == "audio" or .codec_type == "subtitle")] | length')
+        if [[ "$count" -eq $((na + ns)) ]] && mv -f "$PARTIAL_FILE" "$output"; then
+            log "Tracks ordered: $output"
+            return 0
+        fi
+    fi
+    rm -f "$PARTIAL_FILE"
+    err "Ordering failed, $(basename "$video") is unchanged${why:+: $(tail -1 <<< "$why")}"
+    return 1
 }
 
 # ── Command: autosync (ffsubsync - auto sync with video/audio) ───────────────
@@ -5692,8 +5860,8 @@ COMPLETIONS_SHELL=""
 
 cmd_completions() {
     local shell="${COMPLETIONS_SHELL:-bash}"
-    local commands="auto transcribe get search batch translate info clean sync autosync convert merge mix fix extract embed strip text diff config check providers sources completions manpage"
-    local opts="-q --query -l --lang -i --imdb -s --season -e --episode -o --output -p --provider -m --model --trust-codex-input --sources --from --fallback-langs --max-ep --shift --sync-shift --to --merge-with --mix-with --diff-with --playlist --ref --ref-stream --sub --track --all --url --embed --no-embed --force-embed --strip-existing --force-translate --transcribe-provider --whisper-model --chunk-size --max-tokens --no-transcribe --force-transcribe --claude-effort --skip-steps --max-parallel --resume --keep-files --mix --mix-translate --swap --auto --dry-run --json --verbose --quiet -h --help -v --version"
+    local commands="auto transcribe get search batch translate info clean sync autosync convert merge mix fix extract embed strip order text diff config check providers sources completions manpage"
+    local opts="-q --query -l --lang -i --imdb -s --season -e --episode -o --output -p --provider -m --model --trust-codex-input --sources --from --fallback-langs --max-ep --shift --sync-shift --to --merge-with --mix-with --diff-with --playlist --ref --ref-stream --sub --track --all --only --url --embed --no-embed --force-embed --strip-existing --force-translate --transcribe-provider --whisper-model --chunk-size --max-tokens --no-transcribe --force-transcribe --claude-effort --skip-steps --max-parallel --resume --keep-files --mix --mix-translate --swap --auto --dry-run --json --verbose --quiet -h --help -v --version"
 
     case "$shell" in
         bash)
@@ -5759,6 +5927,7 @@ _subtool() {
         'extract:Extract subtitles from video'
         'embed:Embed an SRT into video'
         'strip:Remove all subtitle tracks from video'
+        'order:Put the tracks of a language first'
         'text:Export plain text from subtitle'
         'diff:Compare two subtitle files'
         'config:Display/edit configuration'
@@ -5777,7 +5946,7 @@ _subtool() {
         cmds) _describe 'command' commands ;;
         args)
             case "\$words[1]" in
-                auto|get|search|batch|translate|transcribe|info|clean|sync|autosync|convert|merge|mix|fix|extract|embed|text|diff)
+                auto|get|search|batch|translate|transcribe|info|clean|sync|autosync|convert|merge|mix|fix|extract|embed|strip|order|text|diff)
                     _arguments \\
                         '-q[Search query]:query:' \\
                         '--query[Search query]:query:' \\
@@ -5812,6 +5981,7 @@ _subtool() {
                         '--sub[SRT file to embed]:file:_files' \\
                         '--track[Track number]:track:' \\
                         '--all[Extract all tracks]' \\
+                        '--only[Order only these tracks]:tracks:(audio subs)' \\
                         '--url[Subtitle URL]:url:' \\
                         '--embed[Enable embedding]' \\
                         '--no-embed[Disable embedding]' \\
@@ -5866,6 +6036,7 @@ complete -c subtool -n __fish_use_subcommand -a fix -d 'Repair an SRT'
 complete -c subtool -n __fish_use_subcommand -a extract -d 'Extract subtitles from video'
 complete -c subtool -n __fish_use_subcommand -a embed -d 'Embed subtitles in video'
 complete -c subtool -n __fish_use_subcommand -a strip -d 'Remove all subtitle tracks from video'
+complete -c subtool -n __fish_use_subcommand -a order -d 'Put the tracks of a language first'
 complete -c subtool -n __fish_use_subcommand -a text -d 'Export plain text'
 complete -c subtool -n __fish_use_subcommand -a diff -d 'Compare two subtitles'
 complete -c subtool -n __fish_use_subcommand -a config -d 'Display/edit config'
@@ -5901,6 +6072,7 @@ complete -c subtool -l ref -d 'Reference file' -r -F
 complete -c subtool -l sub -d 'SRT file to embed' -r -F
 complete -c subtool -l track -d 'Track number' -x
 complete -c subtool -l all -d 'Extract all tracks'
+complete -c subtool -l only -d 'Order only these tracks' -x -a 'audio subs'
 complete -c subtool -l url -d 'Subtitle URL' -x
 complete -c subtool -l embed -d 'Enable embedding'
 complete -c subtool -l no-embed -d 'Disable embedding'
@@ -6002,6 +6174,9 @@ Embed an SRT into a video
 .B strip
 Remove all subtitle tracks from a video
 .TP
+.B order
+Put the audio and subtitle tracks of a language first in a video, or a folder of videos (replaces original)
+.TP
 .B text
 Export plain text from subtitle (no timestamps)
 .TP
@@ -6092,6 +6267,9 @@ Track to extract
 .TP
 \fB\-\-all\fR
 Extract all subtitle tracks
+.TP
+\fB\-\-only\fR \fIaudio|subs\fR
+Order only the audio, or only the subtitle tracks
 .TP
 \fB\-\-url\fR \fIurl\fR
 Download a subtitle from an opensubtitles.org URL
@@ -6246,11 +6424,11 @@ _file_arg() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -[qliseopm]|--query|--lang|--imdb|--season|--episode|--output|--provider|--model|--sources|--from|--fallback-langs|--max-ep|--shift|--sync-shift|--to|--merge-with|--diff-with|--mix-with|--playlist|--sub|--track|--ref|--ref-stream|--transcribe-provider|--whisper-model|--chunk-size|--max-tokens|--claude-effort|--skip-steps|--max-parallel|--url)
+            -[qliseopm]|--query|--lang|--imdb|--season|--episode|--output|--provider|--model|--sources|--from|--fallback-langs|--max-ep|--shift|--sync-shift|--to|--merge-with|--diff-with|--mix-with|--playlist|--sub|--track|--only|--ref|--ref-stream|--transcribe-provider|--whisper-model|--chunk-size|--max-tokens|--claude-effort|--skip-steps|--max-parallel|--url)
                 [[ $# -ge 2 ]] || die "Option $1 needs a value" ;;
         esac
         case "$1" in
-            get|search|translate|transcribe|batch|scan|auto|info|clean|sync|autosync|convert|merge|mix|fix|extract|embed|strip|text|diff|providers|sources|check|manpage)
+            get|search|translate|transcribe|batch|scan|auto|info|clean|sync|autosync|convert|merge|mix|fix|extract|embed|strip|order|text|diff|providers|sources|check|manpage)
                 COMMAND="$1"; shift ;;
             completions)
                 COMMAND="completions"; shift
@@ -6301,6 +6479,7 @@ parse_args() {
             --sub)         EMBED_SUB=$(_file_arg "$2"); shift 2 ;;
             --track)       EXTRACT_TRACK="$2"; shift 2 ;;
             --all)         EXTRACT_ALL=true; shift ;;
+            --only)        ORDER_ONLY="$2"; shift 2 ;;
             --ref)         AUTOSYNC_REF=$(_file_arg "$2"); shift 2 ;;
             --ref-stream)  AUTOSYNC_REF_STREAM="$2"; shift 2 ;;
             --force-translate) FORCE_TRANSLATE=true; shift ;;
@@ -6399,6 +6578,7 @@ main() {
         extract)   cmd_extract ;;
         embed)     cmd_embed ;;
         strip)     cmd_strip ;;
+        order)     cmd_order ;;
         text)      cmd_text ;;
         diff)      cmd_diff ;;
         config)    cmd_config ;;
