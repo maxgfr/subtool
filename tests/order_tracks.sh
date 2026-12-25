@@ -46,6 +46,7 @@ ok "order without a language: lists the tracks, changes nothing" cmp -s "$W/film
 ok "order without a language: names them" grep -q 'French' "$W/log"
 run order a.mkv -l fr --dry-run
 ok "order --dry-run: writes nothing" cmp -s "$W/film.mkv" "$W/a.mkv"
+ok "order --dry-run: says the order there is, apart from the new one" grep -q 'audio tracks now: eng (default), ger, fra' "$W/log"
 run order a.mkv -l fr
 ok "order -l fr: exits with 0" [ "$RC" -eq 0 ]
 ok "order -l fr: French audio and subtitles are first and default, the forced track is second" is a.mkv 'a:fra* a:eng a:ger s:fra* s:fre! s:eng s:ger'

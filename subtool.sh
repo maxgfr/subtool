@@ -397,6 +397,14 @@ search_opensubtitles_org() {
     # The .org API requires lowercase, otherwise 302 to invalid host
     local lower_query
     lower_query=$(echo "$query" | tr '[:upper:]' '[:lower:]')
+    # At most 100 answers: with its year, the "Dune" of 1984 is among them. Not for a
+    # series, whose episodes have years of their own.
+    local wanted="$lower_query" year="${PARSED_YEAR:-}"
+    if [[ -z "$year" && "$lower_query" =~ ^(.+)[[:space:]]((19|20)[0-9][0-9])$ ]]; then
+        wanted="${BASH_REMATCH[1]}"; year="${BASH_REMATCH[2]}"
+    elif [[ -n "$year" && -z "$season" && -n "$lower_query" ]]; then
+        lower_query+=" $year"
+    fi
     local encoded_query
     encoded_query=$(urlencode "$lower_query")
 
@@ -422,16 +430,56 @@ search_opensubtitles_org() {
     [[ -z "$count" ]] && { err "opensubtitles-org: unexpected answer"; return 2; }
     [[ "$count" == "0" ]] && return 1
 
-    local filtered="$resp"
+    # The API searches everywhere: "Dark" also finds the episode "The Long Bright Dark"
+    # of True Detective, which has more downloads. The title asked for comes first.
+    [[ -n "$imdb_id" ]] && wanted=""
+    # "dark s01e01", as typed in a plain search
+    [[ "$wanted" =~ ^(.+)[[:space:]]s[0-9]+(e[0-9]+)?$ ]] && wanted="${BASH_REMATCH[1]}"
+    local ranked
+    ranked=$(jq -c --arg wanted "$wanted" --arg whole "$lower_query" --arg year "$year" --arg season "$season" '
+        def key: gsub("[àáâãäåÀÁÂÃÄÅ]"; "a") | gsub("[èéêëÈÉÊË]"; "e") | gsub("[ìíîïÌÍÎÏ]"; "i") | gsub("[òóôõöøÒÓÔÕÖØ]"; "o")
+            | gsub("[ùúûüÙÚÛÜ]"; "u") | gsub("[çÇ]"; "c") | gsub("[ñÑ]"; "n") | ascii_downcase | gsub("[^a-z0-9]+"; "") | ltrimstr("the");
+        # An episode is named "Series" Episode
+        def title: if startswith("\"") then (split("\"")[1] // .) else . end;
+        (if $wanted == "" then [] else [$wanted, $whole] | map(key) - [""] end) as $keys
+        | ($wanted | ascii_downcase | [scan("[a-z0-9]+")]) as $words
+        | map(. as $s | ([.MovieName, .MovieNameEng] | map(strings | title)) as $titles | {
+            id: .SubDownloadLink,
+            name: .SubFileName,
+            title: ($titles[0] // ""),
+            year: (.MovieYear // ""),
+            lang: .LanguageName,
+            source: "opensubtitles-org",
+            downloads: (.SubDownloadsCnt | tonumber),
+            rating: (.SubRating | tonumber),
+            rank: (if ($keys | length) == 0 then 0
+                elif any($titles[] | key; IN($keys[])) then
+                    # For a series, this is the year of the episode
+                    if $year == "" or $season != "" or any($titles[] | key; . == ($whole | key))
+                        or (($s.MovieYear // "" | tonumber? // 0) - ($year | tonumber) | . >= -1 and . <= 1) then 0 else 1 end
+                elif any($titles[] | ascii_downcase | [scan("[a-z0-9]+")]; $words - . == []) then 2
+                # Neither the title nor the episode says it: found by another title ("Money Heist"
+                # for "La casa de papel")
+                elif (.MovieName // "" | ascii_downcase | [scan("[a-z0-9]+")] | $words - . == []) then 4
+                else 3 end)
+        }) | sort_by(.rank, -.downloads)[]' <<< "$resp" 2>/dev/null) || true
 
-    echo "$filtered" | jq -c '.[] | {
-        id: .SubDownloadLink,
-        name: .SubFileName,
-        lang: .LanguageName,
-        source: "opensubtitles-org",
-        downloads: (.SubDownloadsCnt | tonumber),
-        rating: (.SubRating | tonumber)
-    }' 2>/dev/null || true
+    # Nobody to choose, and no such title: a single other one is taken, or the one the
+    # others start with ("Money Heist", "Money Heist: Korea"). Several would be a guess,
+    # and so would "Dark Angel" for "Dark", or a title only found by the one of an episode.
+    if ! ${LISTING:-false}; then
+        local others
+        others=$(jq -rs --argjson words "$(wc -w <<< "$wanted")" '.[0].rank as $best | map(select(.rank == $best)) | (map(.title) | unique | sort_by(length)) as $titles
+            | if $best == 0 or (($best == 3 or ($best == 2 and $words > 1)) and all($titles[]; startswith($titles[0]))) then empty
+              else map(.title + (if .year == "" then "" else " (" + .year + ")" end)) | unique | .[:3] | join(", ") end' <<< "$ranked" 2>/dev/null) || true
+        if [[ -n "$others" ]]; then
+            warn "Nothing titled \"$query\"${year:+ ($year)}, only others: $others. Give its IMDb ID with --imdb, or choose with: subtool search"
+            return 1
+        fi
+        ranked=$(jq -cs '.[0].rank as $best | (map(select(.rank == $best) | .title) | min_by(length)) as $title
+            | map(if $best >= 2 and .title != $title then .rank += 1 else . end) | sort_by(.rank, -.downloads)[]' <<< "$ranked")
+    fi
+    printf '%s\n' "$ranked"
 }
 
 download_opensubtitles_org() {
@@ -582,7 +630,11 @@ _fuzzy_normalize() {
     local q="$1"
     # Strip accents using iconv (transliterate to ASCII)
     if command -v iconv &>/dev/null; then
-        q=$(echo "$q" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null || echo "$q")
+        # The iconv of macOS exits with 1 even when it wrote the result, and "?" stands
+        # for a letter it doesn't know (Cyrillic, Japanese): the title is then kept as it is
+        local ascii
+        ascii=$(iconv -f UTF-8 -t ASCII//TRANSLIT <<< "$q" 2>/dev/null) || true
+        [[ -n "$ascii" && "${ascii//[!?]/}" == "${q//[!?]/}" ]] && q="$ascii"
     fi
     # Collapse common separators (dots, underscores, dashes) to spaces
     q=$(echo "$q" | sed -E 's/[._-]+/ /g')
@@ -678,12 +730,12 @@ select_subtitle() {
         return 1
     fi
 
-    # Sort entries by downloads (descending) so --auto picks the most downloaded
+    # The right title first, then by downloads (descending): --auto picks the first
     local sorted_entries=()
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         sorted_entries+=("$line")
-    done <<< "$(printf '%s\n' "${entries[@]}" | jq -s -c 'sort_by(-.downloads)[]' 2>/dev/null)"
+    done <<< "$(printf '%s\n' "${entries[@]}" | jq -s -c 'sort_by(.rank // 0, -.downloads)[]' 2>/dev/null)"
     if [[ ${#sorted_entries[@]} -gt 0 ]]; then
         entries=("${sorted_entries[@]}")
     fi
@@ -2206,6 +2258,8 @@ parse_smart_query() {
     if [[ "$q" =~ (^|[[:space:]])(19[0-9]{2}|20[0-9]{2})($|[[:space:]]) ]]; then
         PARSED_YEAR="${BASH_REMATCH[2]}"
         q="${q//${BASH_REMATCH[2]}/}"
+        # "1917" is a title
+        [[ -z "${q//[[:space:]-]/}" && -z "$PARSED_IMDB" ]] && { q="$PARSED_YEAR"; PARSED_YEAR=""; }
     fi
 
     # Clean title: trim spaces, orphan dashes, etc.
@@ -2400,6 +2454,9 @@ cmd_search() {
 
     # Login OpenSubtitles if possible
 
+    # Someone chooses in the list; with --auto, nobody does
+    local LISTING=true
+    $AUTO_SELECT && LISTING=false
     local results search_rc=0
     results=$(search_all_sources "$query" "$LANG_TARGET" "$IMDB_ID" "$SEASON" "$EPISODE") || search_rc=$?
     if [[ $search_rc -eq 2 ]]; then
@@ -2422,7 +2479,7 @@ cmd_search() {
             local name
             name=$(echo "$selected" | jq -r '.name // "subtitle"')
             local safe_name
-            safe_name=$(echo "$name" | tr ' /' '_' | tr -cd '[:alnum:]._-')
+            safe_name=$(echo "$name" | sed 's/\.[Ss][Rr][Tt]$//' | tr ' /' '_' | tr -cd '[:alnum:]._-')
             local output="${OUTPUT_DIR}/${safe_name}.${LANG_TARGET}.srt"
 
             log "Downloading..."
@@ -5697,7 +5754,7 @@ _order_video() {
     local order_a=() order_s=() flags=()
     for kind in a s; do
         label="audio"; [[ "$kind" == s ]] && label="subtitle"
-        local lines="" pos=0 idx type def second codec title rank i
+        local lines="" now="" pos=0 idx type def second codec title rank i
         while read -r idx type def second codec lang title <&3; do
             [[ "$type" == "$kind" ]] || continue
             [[ "$lang" == und && "$kind" == s && ${#wanted[@]} -gt 0 ]] && lang=$(_detect_stream_lang "$video" "$pos" </dev/null)
@@ -5707,6 +5764,8 @@ _order_video() {
             done
             [[ $rank -eq 999 ]] && second=0
             lines+="$rank $second $pos $idx $def $codec $lang $title"$'\n'
+            now+="${now:+, }$lang"
+            [[ "$def" -eq 1 ]] && now+=" (default)"
             pos=$((pos + 1))
         done 3<<< "$streams"
         [[ $pos -eq 0 ]] && continue
@@ -5721,7 +5780,7 @@ _order_video() {
             fi
         fi
 
-        info "$label tracks:"
+        if $ordered; then info "$label tracks now: $now"; info "$label tracks in the new order:"; else info "$label tracks:"; fi
         local new=0 old
         while read -r rank second old idx def codec lang title <&3; do
             if $ordered; then

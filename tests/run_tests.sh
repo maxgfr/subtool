@@ -4005,6 +4005,37 @@ ok "1920x1080: a movie, not an episode" has "$RG_OUT" "Movie"
 rg_run search -q Inception -l
 ok "option without its value: named" has "$RG_ERR" "Option -l needs a value"
 
+# ── The title asked for, not the most downloaded one ──
+rg_sub() { printf '{"SubDownloadLink":"https://fake.invalid/%s.gz","SubFileName":"%s.srt","LanguageName":"X","SubDownloadsCnt":"%s","SubRating":"1","MovieName":%s,"MovieYear":"%s"}' "$1" "$1" "$2" "$3" "$4"; }
+rg_titles() { local IFS=,; printf '[%s]\n' "$*" > "$RG/titles.json"; rg_rules "rest.opensubtitles.org|200|$RG/titles.json" "fake.invalid/|200|$RG/one.gz"; }
+rg_got() { ok "$1" grep -q "fake.invalid/$2.gz" "$RG/curl.log"; }
+rg_true=$(rg_sub detective 900 '"\"True Detective\" The Long Bright Dark"' 2014); rg_angel=$(rg_sub angel 800 '"\"Dark Angel\" Heat"' 2000)
+rg_dark=$(rg_sub dark 5 '"\"Dark\" Geheimnisse"' 2017)
+rg_titles "$rg_true" "$rg_angel" "$rg_dark"; rg_run get -q "Dark S01E01" -l de --auto -o out
+rg_got "title: the series asked for wins over a more downloaded one" dark
+rg_titles "$rg_true" "$rg_angel" "$rg_dark"; rg_run batch -q "Dark S01" -l de --max-ep 1 -o out
+rg_got "title: in a batch too" dark
+rg_titles "$rg_true" "$rg_angel"; rg_run get -q "Dark S01E01" -l de --auto -o out
+ok "title: with --auto, other titles are not taken, they are named" bash -c '[ "$1" -eq 1 ] && ! grep -q fake.invalid "$2" && grep -q "Dark Angel.*--imdb" <<< "$3"' _ "$RG_RC" "$RG/curl.log" "$RG_ERR"
+rg_run search -q "Dark S01E01" -l de --json
+ok "title: a search still lists everything" [ "$(jq length <<< "$RG_OUT")" -eq 2 ]
+rg_titles "$(rg_sub korea 900 '"\"Money Heist: Korea\" Episode 1"' 2022)" "$(rg_sub heist 50 '"\"Money Heist\" Efectuar lo acordado"' 2017)"
+rg_run get -q "La casa de papel S01E01" -l fr --auto -o out
+rg_got "title: a series known under another title is found" heist
+rg_titles "$(rg_sub new 900 '"Dune"' 2021)" "$(rg_sub old 5 '"Dune"' 1984)"; rg_run get -q "Dune 1984" -l fr --auto -o out
+rg_got "title: the film of the year asked for" old
+ok "title: the year is part of the search" grep -q "query-dune%201984/" "$RG/curl.log"
+rg_titles "$(rg_sub new 900 '"Dune"' 2021)"; rg_run get -q "Dune 1984" -l fr --auto -o out
+ok "title: the remake is not taken for it" bash -c '[ "$1" -eq 1 ] && ! grep -q fake.invalid "$2"' _ "$RG_RC" "$RG/curl.log"
+rg_titles "$(rg_sub first 900 '"Blade Runner"' 1982)" "$(rg_sub second 5 '"Blade Runner 2049"' 2017)"; rg_run get -q "Blade Runner 2049" -l fr --auto -o out
+rg_got "title: a year that is part of the title" second
+rg_titles "$(rg_sub war 5 '"1917"' 2019)"; rg_run get -q "1917" -l fr --auto -o out
+rg_got "title: a year that is the title" war
+printf '#!/usr/bin/env bash\nsed "s/é/'"'"'e/g"; exit 1\n' > "$RG_BIN/iconv"; chmod +x "$RG_BIN/iconv"
+rg_titles "$(rg_sub amelie 5 '"Amélie"' 2001)"; rg_run get -q "Amélie" -l fr --auto -o out
+ok "title: accents, with the iconv of macOS" bash -c 'grep -q "query-amelie/" "$1" && grep -q "amelie.gz" "$1"' _ "$RG/curl.log"
+rm "$RG_BIN/iconv"
+
 rg_rules "rest.opensubtitles.org|200|$RG/one.json" "fake.invalid/one.gz|200|$RG/one.gz"
 rm -rf "$RG_W/out"
 rg_run get -q "Show S01E01-E03" -l en,fr -o out

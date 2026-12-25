@@ -36,8 +36,8 @@ Languages are codes: `fr`, `en`, `de`, `es`, `ja`, `pt-BR`… Translate the user
 
 ## Rules
 
-1. Look before you write: run the command with `--dry-run` first. For `order` it prints the new order; show it to the user when it covers more than one video.
-2. `order`, `strip` and `auto` replace the video itself. The user who asked for a new order asked for that, so go on; when they want the original kept, add `--keep-files` to `order` or `strip`. Never run `strip` or `--strip-existing` unless the user asked to remove tracks.
+1. Work only on the files and folders the user named. Look for them in the current folder first (`find . -maxdepth 3 -name "Films*"`; a bare `ls` may be an alias that prints nothing here), then at the path as written. If one isn't there, stop and ask where it is: never take another folder, a similar name or the user's film library instead, even when it looks like what they meant.
+2. `order`, `strip` and `auto` replace the video itself, and the former version is lost. Run them with `--dry-run` first: `order` then prints the tracks as they are ("now") and as they would be ("in the new order"), and "Would write" means the file still has to change. For one video the user named, go on. For a folder, show how many videos and which ones would change, and wait for a yes, unless the user has already seen that list. When nobody can answer, use `--keep-files` with `order` and `strip`, and run nothing else that replaces a file. Never run `strip` or `--strip-existing` unless the user asked to remove tracks.
 3. Never leave a command waiting for an answer: pass `--auto` to `get`, `--track <n>` or `--all` to `extract`. Quote every path.
 4. `get`, `search`, `batch`, `scan`, `auto` and the default `translate` send the title or the text to online services. `translate -p codex` also needs `--trust-codex-input`, which only the user can decide.
 5. Messages are on stderr, and the exit code is not 0 when something failed. Say what failed; don't report a success the command didn't print.
